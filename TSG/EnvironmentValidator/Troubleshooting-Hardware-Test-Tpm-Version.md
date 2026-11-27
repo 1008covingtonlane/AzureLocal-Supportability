@@ -309,9 +309,18 @@ Get-VirtualDisk | Select-Object FriendlyName, HealthStatus, OperationalStatus  #
 Get-StorageJob                                       # should be empty (no active repair/resync)
 
 # Only when the cluster is healthy, pause and drain this node so its VMs live-migrate off.
-Suspend-ClusterNode -Name <node> -Drain
+# -Wait returns only after the drain has finished.
+Suspend-ClusterNode -Name <node> -Drain -Wait
 Get-ClusterNode -Name <node> | Select-Object Name, State   # State should be Paused
+# Virtual machines still owned by this node: this should return nothing.
+Get-ClusterGroup | Where-Object { $_.OwnerNode.Name -eq '<node>' -and $_.GroupType -eq 'VirtualMachine' } |
+    Select-Object Name, OwnerNode, State
 ```
+
+Continue only when the node is `Paused` and the last command returns nothing. The node
+reports `Paused` as soon as the drain starts, while its virtual machines are still moving,
+so `Paused` alone does not mean the node is ready for a firmware reboot. If a virtual
+machine cannot move, stop and resolve that before you change firmware.
 
 Then run steps 2 through 5 above (suspend BitLocker, change firmware, confirm, resume
 BitLocker). Finally bring the node back and let storage resync before the next one:
