@@ -269,8 +269,11 @@ already a deployed cluster node. But if you are enabling Secure Boot on a machin
 above: the firmware reboot takes a running node down, so **drain it first** and do this
 **one node at a time**.
 
-This is a [MEDIUM RISK] change: draining live-migrates VMs off the node, and the node is
-unavailable until you resume it.
+**Changes:** Pauses the node in the cluster and live-migrates its virtual machines to the
+other nodes. `Resume-ClusterNode` returns the node to service.
+
+**Plan for:** The node is unavailable until you resume it, so the other nodes must have
+room for its workloads in the meantime.
 
 ```powershell
 # Confirm the cluster is healthy and can lose this one node before you start.
