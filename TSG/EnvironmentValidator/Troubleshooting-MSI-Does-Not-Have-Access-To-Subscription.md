@@ -52,30 +52,27 @@ Type 'ValidateArcIntegration' of Role 'EnvironmentValidator' raised an exception
 # Mitigation
 There are two possible issues that can cause this:
 
-1) Az.Accounts PS Module is correct
+1) The Az.Accounts PS Module does not match the validated recipe
 2) Role Assignment for Azure Stack HCI Device Management Role is not correct.
 
-## If any other version of Az.Accounts apart from 4.0.2 is installed on the nodes follow the below steps:
+## Check the PowerShell modules against the validated recipe
 
-```
-$RequiredModuleName = 'Az.Accounts'
-$RequiredModuleVersion = '4.0.2'
+The Az.Accounts version that Azure Local needs depends on the solution version, and the validated
+recipe on each node sets it. Do not install a fixed version such as 4.0.2: on newer releases that
+downgrade makes the node fail the module check. Run the recipe's module check on each node:
 
-# Get all versions of the module
-Get-InstalledModule -Name $RequiredModuleName -AllVersions
-
-# Uninstall all but the required version.
-Get-InstalledModule -Name $RequiredModuleName -AllVersions | Where-Object { $_.Version -ne $RequiredModuleVersion } | ForEach-Object { Uninstall-Module -Name $RequiredModuleName -RequiredVersion $_.Version -Force }
-
-# If the required version was not present in the first command's output, install it.
-Install-Module -Name $RequiredModuleName -RequiredVersion $RequiredModuleVersion -Force
-
-# Verify only the required version is installed
-Get-InstalledModule -Name $RequiredModuleName -AllVersions
+```powershell
+$result = Invoke-AzStackHciValidatedRecipeValidation -PassThru -Include Test-PSModules
+$result | Where-Object Name -eq 'AzStackHci_ValidatedRecipe_PowerShellModule_Version' |
+    Select-Object Name, Status, @{n='Detail';e={$_.AdditionalData.Detail}}
 ```
 
+- `SUCCESS`: the modules match the recipe. Do not change Az.Accounts; check access control below.
+- `FAILURE`: follow [AzStackHci_ValidatedRecipe_PowerShellModule_Version](Troubleshooting-Test-PowerShell-Module-Version.md),
+  which repairs the modules to the recipe's versions.
 
-## If the only version of Az.Accounts is 4.0.2 on the system, check access control
+
+## If the module check passes, check access control
 ***
 1. Login to azure portal and Go to Resource group in which Azure Local resource is present.
 2. Select 'Access Control (IAM)'
