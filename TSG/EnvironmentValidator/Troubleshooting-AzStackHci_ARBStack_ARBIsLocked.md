@@ -75,11 +75,11 @@ else {
 
 The same record is on the Windows event log as Event ID 17205 in `AzStackHciEnvironmentChecker`, and in the Azure portal on the cluster's **Updates** tab when a pre-update health check fails.
 
-**Confirm directly against Azure (authoritative).** List the locks on the ARB appliance. First find the appliance, then list its locks:
+**Confirm directly against Azure (authoritative).** List the locks on the ARB appliance. First find the appliance, then list its locks. Use the ARB name from the validator message (`cluster-<id>-arcbridge`): the subscription can hold other Arc Resource Bridges, and their locks are not part of this failure.
 
 ```powershell
-# Find the ARB appliance (name + resource group)
-az resource list --resource-type "Microsoft.ResourceConnector/appliances" --query "[].{name:name, rg:resourceGroup}" -o table
+# Find the ARB appliance named in the validator message, and its resource group
+az resource list --resource-type "Microsoft.ResourceConnector/appliances" --name "<arbName>" --query "[].{name:name, rg:resourceGroup}" -o table
 
 # List locks on it (replace <arbName> and <arbRG> from the line above)
 az lock list --resource "<arbName>" --resource-type "Microsoft.ResourceConnector/appliances" --resource-group "<arbRG>" -o table
@@ -120,13 +120,19 @@ Locks are inherited, so a lock on the ARB can live on the appliance itself, on i
 $arb = '<arbName>'; $rg = '<arbRG>'
 # On the appliance
 az lock list --resource $arb --resource-type "Microsoft.ResourceConnector/appliances" --resource-group $rg -o table
-# On the resource group
-az lock list --resource-group $rg -o table
-# On the subscription
-az lock list -o table
+# Defined on the resource group itself. az lock list --resource-group also returns the locks
+# on every resource in the group, so keep only the group's own locks.
+az lock list --resource-group $rg -o json | ConvertFrom-Json |
+    Where-Object { $_.id -match "/resourceGroups/$([regex]::Escape($rg))/providers/Microsoft\.Authorization/locks/[^/]+$" } |
+    Select-Object name, level, id
+# Defined on the subscription itself. az lock list also returns the locks on every resource
+# group and resource, so keep only the subscription's own locks.
+az lock list -o json | ConvertFrom-Json |
+    Where-Object { $_.id -match '^/subscriptions/[^/]+/providers/Microsoft\.Authorization/locks/[^/]+$' } |
+    Select-Object name, level, id
 ```
 
-Note each lock's `name` and `level` (`ReadOnly` or `CanNotDelete`) and the scope it is defined at. You remove it at the scope where it is defined.
+Note each lock's `name` and `level` (`ReadOnly` or `CanNotDelete`) and the scope it is defined at. You remove it at the scope where it is defined. A lock on another resource in the same resource group or subscription does not apply to the ARB; leave it in place.
 
 ### 4. Consequences if you do not fix this
 
