@@ -15,7 +15,7 @@
   </tr>
   <tr>
     <th style="text-align:left;">Affected Versions</th>
-    <td><strong>10.2509.0.2010 and later</strong> (Fixed in 2607)</td>
+    <td><strong>10.2509.0.2010 through 2606</strong> (Fixed in 2607)</td>
   </tr>
 </table>
 
@@ -53,7 +53,15 @@ Get-ChildItem "$env:SystemRoot\System32\CodeIntegrity\CiPolicies\Active" -Filter
     Select-Object Name, Length, LastWriteTime
 ```
 
-If this returns one or more `.cip` files but the system does not have customer-configured WDAC policies, you are hitting this known issue. The files are supplemental policies placed by a platform telemetry component and are safe to temporarily rename.
+If this returns one or more `.cip` files and the upgrade validation failed with the null-valued expression error above, you are likely hitting this known issue. A GUID-named `.cip` file is not by itself proof that it is the platform's supplemental policy: base policies, including policies your security team deployed, use the same kind of file name. Before you rename anything, list the active policies on the node:
+
+```powershell
+# A base policy has PolicyID equal to BasePolicyID; a supplemental policy has a different BasePolicyID.
+(& "$env:SystemRoot\System32\CiTool.exe" -lp -json | ConvertFrom-Json).Policies |
+    Select-Object PolicyID, BasePolicyID, FriendlyName, IsSystemPolicy, IsEnforced
+```
+
+Each file name from the first command is a `PolicyID` in braces. Continue to Step 2 only if every file from the first command is listed here as a supplemental policy (its `PolicyID` differs from its `BasePolicyID`) and your security team confirms that it did not deploy that policy. If any file is a base policy or is not listed, or `CiTool.exe` is not available on the node, do not rename any file; contact Microsoft Support.
 
 ### Step 2: Temporarily rename the supplemental policy files
 
