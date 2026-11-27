@@ -69,6 +69,9 @@ Each file name from the first command is a `PolicyID` in braces. Continue to Ste
 > Renaming active `.cip` files can change WDAC enforcement. Only use this workaround if you have confirmed WDAC is **not** intentionally configured/enforced in your environment.
 
 On **each cluster node** (not just the seed node), rename the supplemental `.cip` files so the validator no longer detects them:
+
+**Changes:** Renames the matched `.cip` files in the Code Integrity active policies folder to `<name>.cip.backup` on the node where you run it. Renaming a file back to its original name restores it.
+
 ```powershell
 $cipPath = "$env:SystemRoot\System32\CodeIntegrity\CiPolicies\Active"
 $cipFiles = Get-ChildItem -Path $cipPath -Filter *.cip |
