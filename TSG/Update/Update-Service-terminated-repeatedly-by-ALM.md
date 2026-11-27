@@ -53,6 +53,8 @@ Health check result files are stored in the `C:\ClusterStorage\Infrastructure_1\
 
 The following command can be used to clean up all the directories. Save this script on one of the cluster nodes and run.
 
+**Changes:** Deletes the health check result folders of installed updates and all but the 10 newest system health check results on the infrastructure share. When it deletes anything, it also clears the update service's update cache. It does not change installed updates or the update service configuration.
+
 ```powershell
 $ErrorActionPreference = "Stop"
 
@@ -117,6 +119,8 @@ if ($removedHC)
 ## Remove failed Update action plan instances
 Delete all failed Update action plans except for the last failed one.
 
+**Changes:** Deletes every failed action plan instance whose name matches `MAS Update`, except the most recent failed one. Other action plan instances are not touched.
+
 ```
 Import-Module ECEClient -DisableNameChecking
 $failedUpdates = Get-ActionPlanInstances | ? { $_.Status -eq "Failed" -and $_.ActionPlanName -match "MAS Update" } | sort LastModifiedDateTime -Descending | select -Skip 1
@@ -139,6 +143,10 @@ This can be done by changing the configured value for the memory limit in the up
 
 > [!NOTE]
 > The maximum value allowed by ALM resource governance is **8GB (8192 MB)**. If the configured error limit exceeds this, the next Solution update will fail at patching the update service. If the error limit is configured higher than 8GB temporarily, it must be reset down to 8192 or lower before taking the next Solution update.
+
+**Changes:** On every cluster node, rewrites the update service agent manifest in `C:\Agents\AgentManifests` with the new warning and error memory limits, restarts the AzureStack Agent Lifecycle Agent service, and restarts the update service on the node where it is running. Before the next solution update, the error limit must be 8192 MB or lower (see the note above).
+
+**Plan for:** Restarting the update service interrupts any update operation that is running at that moment.
 
 ```powershell
 $nodes = Get-ClusterNode | % Name
