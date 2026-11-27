@@ -153,6 +153,8 @@ There is no imminent impact: nodes keep booting and running, and Defender still 
 
 Remove the Attack Surface Reduction configuration from **every Group Policy scope the check reported** so that the Azure Local OSConfig security baseline manages Defender ASR again. Use the scopes from Step 3.
 
+**Changes:** Sets the Attack Surface Reduction policy to **Not Configured** in each reported Group Policy scope (a domain Group Policy object or the node's local policy), so the Azure Local security baseline (OSConfig) manages Defender ASR on these nodes. A change to a domain Group Policy object applies to every computer in its scope, not only these nodes. It does not restart nodes or move virtual machines.
+
 **Most common fix (start here):** in the great majority of cases the finding comes from a domain Group Policy object that a directory administrator applied to the nodes' organizational unit. Edit that GPO (Step 5.1), set the ASR policy to **Not Configured**, then run `gpupdate /force` on each node (Step 5.3). This is a configuration change only: it does **not** restart nodes or bounce running VMs.
 
 1. **For a domain scope (a `SOMID` that is an Active Directory distinguished name, for example `OU=Hci001,DC=contoso,DC=com`):** in the Group Policy Management Console, edit the Group Policy object linked at that scope (the GPO name from the `gpresult` report in Step 3) and clear the ASR configuration at:
@@ -177,7 +179,7 @@ Let the Azure Local security baseline (OSConfig) manage Defender ASR rather than
 
 > **Note:** the Remediation link that this check prints (`aka.ms/azurelocalsecuritydefenderpolicyTSG`) does not currently resolve to a document. Use the guidance in this TSG and the security-baseline links above.
 
-Removing an ASR rule from Group Policy so the OSConfig-managed Defender baseline applies is a [LOW RISK] change. Coordinate with whoever owns the reported GPO, and confirm the OSConfig security baseline is the intended source of the Defender configuration for these nodes.
+Coordinate with whoever owns the reported GPO, and confirm the OSConfig security baseline is the intended source of the Defender configuration for these nodes.
 
 ### 6. Verification: prove the failure cleared
 
