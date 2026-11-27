@@ -142,6 +142,8 @@ The Azure Local solution update will fail at the ARB upgrade step (`UpgradeArbAn
 
 Remove the lock from the scope where it is defined so the ARB upgrade can proceed.
 
+**Changes:** Removes the lock from the scope where it is defined. The running ARB is not affected. A lock removed from the resource group or the subscription also stops protecting every other resource at that scope.
+
 **Most common fix (start here):** the block is usually a single `CanNotDelete` or `ReadOnly` lock on the ARB appliance (or inherited from its resource group). Delete that lock (portal Locks blade, or `az lock delete` below), then re-run the update. Removing a lock is an Azure metadata change: it does **not** restart the ARB or disrupt running VMs or AKS workloads. Coordinate with whoever applied the lock first (locks are often applied deliberately by a governance or resource-protection policy, or inherited from a subscription or resource-group lock set by a platform team).
 
 **Remove the lock (Azure portal):**
@@ -169,7 +171,7 @@ For the full background on the update-time failure this prevents (including the 
 - [ARB upgrade fails with ApplianceResourceScopeLocked (appliance scope lock)](../Update/UpgradeArbAndExtensions_fails_ApplianceResourceScopeLocked.md)
 - [Known issue: ScopeLockedError during ARB Upgrade](../Upgrade/Known-issue-ScopeLockedError-ARB-Upgrade.md)
 
-Removing an Azure resource lock is a [LOW RISK] metadata change that does not affect the running ARB. Confirm with the lock's owner first, since the lock may have been applied deliberately to protect the resource.
+Confirm with the lock's owner first, since the lock may have been applied deliberately to protect the resource.
 
 ### 6. Verification: prove the failure cleared
 
