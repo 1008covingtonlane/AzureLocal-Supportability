@@ -1,0 +1,329 @@
+# TSG | 2509 | Update Service terminated repeatedly by ALM due to high memory usage
+
+Update service can be frequently terminated due to exceeding the maximum configured memory limit. If the service is terminated in this way during preparation, preparation may be unable to complete successfully.
+
+**Impact and owner:** while this happens, update preparation can't finish. Running VMs, storage, and the cluster keep running; only the update service is stopped and restarted. The cluster administrator fixes it with an account that can run PowerShell on every machine. No network or hardware change is needed.
+
+# Symptoms
+One symptom observed is that update service is continuously terminated in the middle of every update preparation attempt, while update service is waiting for the health check action plan to complete.
+
+# Issue Validation
+To confirm the scenario that you are encountering is the issue documented in this article, confirm you are seeing the following behavior(s)
+
+## PowerShell script
+
+Update service process termination can be detected in the Windows Event logs by examining events in Event Viewer or through PowerShell on the cluster node that is the owner of the `Azure Stack HCI Update Service Cluster Group`. 
+
+Find the current update service owner node:
+```powershell
+Get-ClusterGroup "Azure Stack HCI Update Service Cluster Group"
+```
+
+Sample output:
+```
+Name                                         OwnerNode State
+----                                         --------- -----
+Azure Stack HCI Update Service Cluster Group Node01    Online
+```
+
+The service that enforces the update service memory limit writes these events to the Application log, with event ID 1 and level Error. On older releases it is the Agent Lifecycle Agent (ALM), and its events use the provider name `AzureStack Agent Lifecycle Agent`. On newer releases, including 2701, the Resource Governor Agent (`AzureStack Resource Governor Agent`) writes them, and its events use the provider name `ResourceGovernorAgent`. The message text is the same for both.
+
+Run the following commands to find events indicating that the update service was terminated due to exceeding the memory limit. The command checks both provider names, so it works on every release:
+
+```powershell
+Get-WinEvent -LogName Application | where { $_.ProviderName -in @("AzureStack Agent Lifecycle Agent", "ResourceGovernorAgent") } | where Message -match "Azure Stack HCI Update Service: Memory Error Limit Reached"
+```
+
+Sample output from an older release (on newer releases, `ProviderName` is `ResourceGovernorAgent`). Note the `TimeCreated` value to determine that these are recent, relevant events. If the event times are not recent they are likely not relevant:
+```
+   ProviderName: AzureStack Agent Lifecycle Agent
+
+TimeCreated                      Id LevelDisplayName Message
+-----------                      -- ---------------- -------
+10/10/2025 6:46:46 PM             1 Error            Azure Stack HCI Update Service: Memory Error Limit Reached, terminating process. Current private memory usage = 4294967384 bytes, memory limit = 4294967296 bytes.
+```
+
+The same events can be viewed in Event Viewer, in the Windows Logs > Application log.
+
+Each event is written on the machine where the update service was running when it was terminated. If the update service cluster group has moved between machines, run the command on each machine.
+
+
+# Cause
+
+There is a bug found in 2509 which is a memory leak in a serializer used by the update service cache. This leak can be exacerbated by a large number of health check result objects. These objects are retained even for installed updates and are reported in the corresponding update object returned by `Get-SolutionUpdate`.
+
+# Mitigation Details
+
+## Remove health check result files for installed updates
+Health check result files are stored in the `C:\ClusterStorage\Infrastructure_1\Shares\SU1_Infrastructure_1\Updates\HealthCheck` directory on the infrastructure volume. Within that directory, there will be a subdirectory named `System` and additional subdirectories containing the names of installed updates like (for example) `Solution11.2508.1001.51` or `SBE4.1.2508.1`. Directories that correspond to updates that are already installed can be cleaned up.
+
+The following command can be used to clean up all the directories. Save this script on one of the cluster nodes and run.
+
+The script uses the default infrastructure volume path. Before you run it, check that `Test-Path "C:\ClusterStorage\Infrastructure_1\Shares\SU1_Infrastructure_1\Updates\HealthCheck"` returns `True`. If it returns `False`, don't edit the path; contact Microsoft Support.
+
+```powershell
+$ErrorActionPreference = "Stop"
+
+Write-Host "Checking for installed updates."
+$installedUpdates = Get-SolutionUpdate | where State -eq Installed
+$resourceIds = @( $installedUpdates | % { $_.ResourceId.Split('/')[-1] } )
+Write-Host "Found $($installedUpdates.Count) installed updates: $($resourceIds -join ", ")"
+
+$removedHC = $false
+
+if ($resourceIds.Count -gt 0)
+{
+    foreach ($resourceId in $resourceIds)
+    {
+        $healthCheckPath = Join-Path "C:\ClusterStorage\Infrastructure_1\Shares\SU1_Infrastructure_1\Updates\HealthCheck" $resourceId
+        if (Test-Path $healthCheckPath)
+        {
+            Write-Host "Removing health check directory for $resourceId"
+            $removedHC = $true
+            Remove-Item -Path $healthCheckPath -Recurse -Force -Verbose
+        }
+        else
+        {
+            Write-Host "No health check found for $resourceId at $healthCheckPath"
+        }
+    }
+}
+
+$systemHealthPath = Join-Path "C:\ClusterStorage\Infrastructure_1\Shares\SU1_Infrastructure_1\Updates\HealthCheck" "System"
+if (Test-Path $systemHealthPath)
+{
+    $oldSystemChecks = Get-ChildItem $systemHealthPath | sort LastWriteTime | select -SkipLast 10
+    if ($oldSystemChecks)
+    {
+        Write-Host "Removing $($oldSystemChecks.Count) old system health check results."
+        $removedHC = $true
+        $oldSystemChecks | Remove-Item -Force -Verbose
+    }
+    else
+    {
+        Write-Host "No stale health checks found at $systemHealthPath"
+    }
+}
+
+if ($removedHC)
+{
+    Write-Host "Some health checks were removed, so clearing update service cache."
+    $clientCert = ls Cert:\LocalMachine\My\ | ? Subject -match "URP" | sort NotAfter | select -last 1
+    $updateEndpoint = "https://$(Get-ClusterGroup "Azure Stack HCI Update Service Cluster Group" | % OwnerNode | % Name).$($env:USERDNSDOMAIN):4900"
+    $clearCacheResult = Invoke-WebRequest -Certificate $clientCert -UseBasicParsing -Uri "$updateEndpoint/caches/Update" -Method "Delete"
+    if ([int]::TryParse($clearCacheResult.Content, [ref]$null))
+    {
+        Write-Host "Removed $($clearCacheResult.Content) updates from the cache."
+    }
+    else
+    {
+        Write-Host "Result from clearing the cache: $($clearCacheResult | Out-String)"
+    }
+}
+```
+
+## Remove failed Update action plan instances
+Delete all failed Update action plans except for the last failed one.
+
+**Changes:** deletes the records of failed update action plan runs, except the newest one. Installed updates, the cluster, and running VMs don't change.
+
+> [!WARNING]
+> Deleted action plan records can't be restored. To see which runs the block deletes, run its first three lines on their own first, then run `$failedUpdates | Format-Table InstanceID, ActionPlanName, Status, LastModifiedDateTime -AutoSize` to list them. Nothing is deleted until the `foreach` loop runs.
+
+```
+Import-Module ECEClient -DisableNameChecking
+$failedUpdates = Get-ActionPlanInstances | ? { $_.Status -eq "Failed" -and $_.ActionPlanName -match "MAS Update" } | sort LastModifiedDateTime -Descending | select -Skip 1
+$instanceIDs = $failedUpdates.InstanceID
+
+$eceClient = Create-ECEClusterServiceClient
+$deleteActionPlanInstanceDescription = New-Object Microsoft.AzureStack.Solution.Deploy.EnterpriseCloudEngine.Controllers.Models.DeleteActionPlanInstanceDescription
+
+foreach ($actionPlanInstanceID in $instanceIDs) {
+    # remove old instance
+    $deleteActionPlanInstanceDescription.ActionPlanInstanceID = $actionPlanInstanceID
+    $eceClient.DeleteActionPlanInstance($deleteActionPlanInstanceDescription).Wait()
+}
+```
+
+## (Last Resort) Increase update service memory limit
+If the problem is still occurring, the final thing to do is to temporarily increase the configured memory limit for the update service.
+
+This can be done by changing the configured value for the memory limit in the update service agent manifest on each node and restarting the ALM agent. To do so, set the expected values at the top of this script in MB (existing suggested values are warning: 5.5GB and error: 6GB) and run this script **on every cluster node**.
+
+Releases that use ALM are the ones where the ALM agent's service, `AzureStack Agent Lifecycle Agent`, is installed. On newer releases, including 2701, that service isn't installed and the Resource Governor Agent enforces the limit. A `C:\Agents\AgentManifests` folder can be left over from an earlier release, but nothing enforces the manifest in it. The update service limits appear in two files on each node: the update service's registration file, `Azure Stack HCI Update Service.json` in `C:\ProgramData\Microsoft\AzureStack\ResourceGovernance`, and `AgentManifest.json` in the update service package folder under `C:\NugetStore`. On 2701 both files hold the suggested values (warning 5632 MB, error 6144 MB). The script edits the ALM agent manifest only on a node where both the `AzureStack Agent Lifecycle Agent` service and the `C:\Agents\AgentManifests` folder exist. On any other node it reads both files and changes nothing: it reports the limits in each file, or stops if a file holds lower values than those at the top of the script. It also stops if it can't find one of the files, because one file alone can't confirm the limits. Don't edit either file; if the script stops, contact Microsoft Support.
+
+> [!NOTE]
+> On releases that use ALM (the `AzureStack Agent Lifecycle Agent` service is installed), the maximum value allowed by ALM resource governance is **8GB (8192 MB)**. If the configured error limit exceeds this, the next Solution update will fail at patching the update service. If the error limit is configured higher than 8GB temporarily, it must be reset down to 8192 or lower before taking the next Solution update.
+
+**Changes:** on releases that use ALM, the script raises the update service memory limits in the ALM agent manifest on each node where they are below the values at the top of the script. On those nodes it then restarts the ALM agent (`AzureStack Agent Lifecycle Agent`) and, if the update service is running there, the update service. It never lowers a limit, so a node whose limits are already at or above the suggested values is left unchanged. It prints each node's limits before changing them; to restore them, set those values back in the same file and restart the ALM agent. On a node without the ALM service or the `C:\Agents\AgentManifests` folder, the script changes nothing.
+
+**Plan for:** restarting the update service interrupts any update preparation in progress. Run the script when no update or update preparation is running.
+
+The script stops without changing a node if the error limit would be above the 8192 MB ALM maximum, or if the node's manifest doesn't hold both limits. To check the result, run the detection command in Issue Validation during the next update preparation. If new termination events appear, contact Microsoft Support; a higher limit doesn't stop every case.
+
+```powershell
+$nodes = Get-ClusterNode | % Name
+
+Write-Host "Running script block on nodes: $($nodes -join ', ')"
+Invoke-Command -ComputerName $nodes -ScriptBlock {
+    $ErrorActionPreference = "Stop"
+
+    # Values in MB
+    $memoryWarningLimit = 5632
+    $memoryErrorLimit = 6144
+
+    if ($memoryErrorLimit -lt 4096)
+    {
+        throw "[$($env:ComputerName)] Current memory limit is 4096. If this TSG is being used, the suggested memory limit should be higher."
+    }
+
+    if ($memoryErrorLimit -lt $memoryWarningLimit)
+    {
+        throw "[$($env:ComputerName)] Warning limit ($memoryWarningLimit) must be lower than the Error limit $($memoryErrorLimit)"
+    }
+
+    if (-not (Test-Path "C:\Agents\AgentManifests") -or -not (Get-Service "AzureStack Agent Lifecycle Agent" -ErrorAction SilentlyContinue))
+    {
+        # No ALM service (newer releases, including 2701), even if an old AgentManifests folder is left over. Report the limits from both files that hold them, and change nothing.
+        $limitFiles = @(Join-Path $env:ProgramData "Microsoft\AzureStack\ResourceGovernance\Azure Stack HCI Update Service.json")
+        $notFound = @()
+        $updateService = Get-CimInstance -ClassName Win32_Service -Filter "Name='Azure Stack HCI Update Service'"
+        if ($updateService -and $updateService.PathName -match '^"?([^"]+\.exe)')
+        {
+            $limitFiles += Join-Path (Split-Path $Matches[1] -Parent) "AgentManifest.json"
+        }
+        else
+        {
+            $notFound += "AgentManifest.json (the Azure Stack HCI Update Service is not installed on this node)"
+        }
+        $lowerLimits = $false
+        foreach ($limitFile in $limitFiles)
+        {
+            if (-not (Test-Path -LiteralPath $limitFile))
+            {
+                $notFound += $limitFile
+                continue
+            }
+            $limits = @{}
+            Select-String -LiteralPath $limitFile -Pattern '"(WarningMemoryLimitMB|ErrorMemoryLimitMB)"\s*:\s*(\d+)' -AllMatches |
+                ForEach-Object { $_.Matches } | ForEach-Object { $limits[$_.Groups[1].Value] = [int]$_.Groups[2].Value }
+            Write-Host "[$($env:ComputerName)] $limitFile sets Warning limit $($limits["WarningMemoryLimitMB"])MB and Error limit $($limits["ErrorMemoryLimitMB"])MB"
+            if (-not ($limits["WarningMemoryLimitMB"] -ge $memoryWarningLimit -and $limits["ErrorMemoryLimitMB"] -ge $memoryErrorLimit))
+            {
+                $lowerLimits = $true
+            }
+        }
+        if ($lowerLimits)
+        {
+            throw "[$($env:ComputerName)] The update service memory limits are lower than the suggested values. Don't edit these files; contact Microsoft Support."
+        }
+        if ($notFound.Count -gt 0)
+        {
+            throw "[$($env:ComputerName)] Can't confirm the update service memory limits on this node, because not every file that holds them was found. Not found: $($notFound -join '; '). Contact Microsoft Support."
+        }
+        Write-Host "[$($env:ComputerName)] No changes needed. Both files set at least the suggested values."
+        return
+    }
+
+    if ($memoryErrorLimit -gt 8192)
+    {
+        throw "[$($env:ComputerName)] Error limit $($memoryErrorLimit)MB is above 8192MB, the maximum that ALM allows. Set a lower value at the top of the script."
+    }
+
+    $updateAgentManifestFileName = ls "C:\Agents\AgentManifests\*Update Service*"
+    if ($updateAgentManifestFileName.Count -gt 1)
+    {
+        throw "[$($env:ComputerName)] Unexpectedly found more than one update service agent manifest in C:\Agents"
+    }
+
+    if (-not $updateAgentManifestFileName)
+    {
+        throw "[$($env:ComputerName)] Unable to find the update agent manifest at C:\Agents\AgentManifests"
+    }
+
+    Write-Host "[$($env:ComputerName)] Found update agent manifest at $($updateAgentManifestFileName.FullName)"
+    $updateAgentManifest = Get-Content $updateAgentManifestFileName.FullName -Raw | ConvertFrom-Json
+    $limits = $updateAgentManifest.WindowsServiceInstallationParameters.ResourceGovernanceConfiguration
+    if ($null -eq $limits.WarningMemoryLimitMB -or $null -eq $limits.ErrorMemoryLimitMB)
+    {
+        throw "[$($env:ComputerName)] The update agent manifest doesn't contain both memory limits. Contact Microsoft Support."
+    }
+    $currentWarningLimit = [int]$limits.WarningMemoryLimitMB
+    $currentErrorLimit = [int]$limits.ErrorMemoryLimitMB
+    Write-Host "[$($env:ComputerName)] Current limits: Warning $($currentWarningLimit)MB and Error $($currentErrorLimit)MB"
+
+    if ($currentErrorLimit -gt 8192)
+    {
+        throw "[$($env:ComputerName)] The configured Error limit ($($currentErrorLimit)MB) is above 8192MB, so the next Solution update will fail at patching the update service. Contact Microsoft Support."
+    }
+
+    # Raise only: keep any limit that is already at or above the suggested value.
+    $newWarningLimit = [Math]::Max($currentWarningLimit, $memoryWarningLimit)
+    $newErrorLimit = [Math]::Max($currentErrorLimit, $memoryErrorLimit)
+    if ($newErrorLimit -lt $newWarningLimit)
+    {
+        throw "[$($env:ComputerName)] Keeping the existing Warning limit ($($currentWarningLimit)MB) would leave it above the Error limit ($($newErrorLimit)MB). Contact Microsoft Support."
+    }
+
+    if ($newWarningLimit -ne $currentWarningLimit -or $newErrorLimit -ne $currentErrorLimit)
+    {
+        Write-Host "[$($env:ComputerName)] Setting Warning limit to $($newWarningLimit)MB and Error limit to $($newErrorLimit)MB"
+        $limits.WarningMemoryLimitMB = $newWarningLimit
+        $limits.ErrorMemoryLimitMB = $newErrorLimit
+
+        Write-Host "[$($env:ComputerName)] Saving edited agent manifest back to $($updateAgentManifestFileName.FullName)"
+        $updateAgentManifest | ConvertTo-Json -Depth 10 | Set-Content -Path $updateAgentManifestFileName.FullName
+
+        Write-Host "[$($env:ComputerName)] Restarting ALM agent to pick up new config."
+        Get-Service "AzureStack Agent Lifecycle Agent" | Restart-Service
+
+        $updateService = Get-Service "Azure Stack HCI Update Service"
+        if ($updateService.Status -eq "Running")
+        {
+            Write-Host "[$($env:ComputerName)] Restarting update service to be monitored with new memory limit values."
+            $updateService | Restart-Service
+        }
+        else
+        {
+            Write-Host "[$($env:ComputerName)] Update service is not primary on this node. Current status: $($updateService.Status)"
+        }
+    }
+    else
+    {
+        Write-Host "[$($env:ComputerName)] No changes needed. The existing limits are already at or above the suggested values."
+    }
+}
+```
+
+# Verify the fix
+
+After a mitigation, start preparation again for the update you were preparing, with preparation only, so nothing is installed. The block prints the time it starts preparation, in UTC; note it. To find the update's `ResourceId`, run `Get-SolutionUpdate | Format-Table ResourceId, DisplayName, State`.
+
+**Changes:** starts preparation (download and pre-update health checks) for that one update. It doesn't install the update, and running VMs aren't affected. After preparing with `-PrepareOnly`, install this update with PowerShell, not the Azure portal: starting it from the portal after a PowerShell preparation isn't supported.
+
+```powershell
+"Preparation started (UTC): $((Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture))"
+Get-SolutionUpdate -Id '<ResourceId of the update you were preparing>' | Start-SolutionUpdate -PrepareOnly
+```
+
+While preparation runs, and again after it finishes, run this read-only block on every machine that owned the `Azure Stack HCI Update Service Cluster Group` during preparation. If you don't know which machines owned it, run the block on every machine in the cluster. A termination is logged only on the machine where the update service was running, so a machine that never ran it shows nothing.
+
+```powershell
+try {
+    $last = Get-WinEvent -LogName Application -ErrorAction Stop |
+        Where-Object { $_.ProviderName -in @("AzureStack Agent Lifecycle Agent", "ResourceGovernorAgent") -and $_.Message -match "Azure Stack HCI Update Service: Memory Error Limit Reached" } |
+        Select-Object -First 1
+    if ($last) { "Newest update service termination on $($env:COMPUTERNAME) (UTC): $($last.TimeCreated.ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture))" } else { "No update service termination events found on $($env:COMPUTERNAME)." }
+}
+catch {
+    "EVENT_LOG_NOT_READ on $($env:COMPUTERNAME): the Application log couldn't be read, so this result says nothing about terminations. Error: $($_.Exception.Message)"
+}
+Get-ClusterGroup "Azure Stack HCI Update Service Cluster Group" | Format-Table Name, OwnerNode, State
+Get-SolutionUpdate | Format-Table DisplayName, State
+```
+
+Expected result: on every machine you checked, no termination events, or a newest termination that is older than the start time the preparation block printed (both times are UTC); the cluster group `Online`; and, once preparation finishes, the update's `State` is `ReadyToInstall`.
+
+If any machine prints `EVENT_LOG_NOT_READ`, that machine wasn't checked: fix the cause in the error (for example, run PowerShell as an administrator) and run the block there again. If the newest termination on any machine is later than the start time the preparation block printed, the update service was terminated again. Try the next mitigation in order. If terminations continue after the last-resort step, contact Microsoft Support, and include the output of this block from each machine and of the detection command in [Issue Validation](#issue-validation).
+
+If every machine was read and none shows a termination later than the start time, but once preparation ends the update's `State` isn't `ReadyToInstall`, the update service wasn't terminated during this preparation. Don't apply another mitigation from this article: for `HealthCheckFailed`, find and fix the failed health checks with the PowerShell steps in [Troubleshoot health check failures](https://learn.microsoft.com/azure/azure-local/manage/troubleshoot-health-check-failures?pivots=management-tool-powershell#viewing-health-check-or-readiness-results), not **Try again** in the Azure portal, because this update was prepared with PowerShell; for another failed state, such as `DownloadFailed` or `PreparationFailed`, find and fix the cause with [Troubleshoot solution updates](https://learn.microsoft.com/azure/azure-local/update/update-troubleshooting-23h2), but don't use its **Resume an update** steps: `Start-SolutionUpdate` without `-PrepareOnly` continues into installation, and **Try again** in the Azure portal isn't supported after a PowerShell preparation. Then prepare again with the preparation block above.
