@@ -69,11 +69,11 @@ _Error event message from edge common logger: Exception while checking time of n
 &emsp;&emsp;at System.DateTimeParse.Parse(String s, DateTimeFormatInfo dtfi, DateTimeStyles styles)<br>
 &emsp;&emsp;at EdgeCommonClient.NotificationClientUtils.IsNotificationWithinExpiry(String notification, IEdgeCommonLogger logger)_
 
-You can also validate what the current culture settings are for the System account, this is the account that the LCM Controller Service runs under:
+You can also validate what the current culture settings are for the System account, this is the account that the LCM Controller Service runs under. It changes nothing. It prints `DATE_FORMAT_US` when the System account has the US date formats, and `DATE_FORMAT_NOT_US` followed by the current formats when it doesn't:
 
 ```powershell
 $dateformat = Get-ItemProperty -Path "Registry::HKEY_USERS\S-1-5-18\Control Panel\International\" 
-if ($dateformat.sShortDate -ne "M/d/yyyy" -or $dateFormat.sLongDate -ne "dddd, MMMM d, yyyy") {Write-Host -ForeGroundColor red "`nDate format is not expected! Please run the recommended mitigation steps.`n"} else {Write-Host -ForeGroundColor green "`nExpected Date format!`n"}
+if ($dateformat.sShortDate -ne "M/d/yyyy" -or $dateFormat.sLongDate -ne "dddd, MMMM d, yyyy") {"DATE_FORMAT_NOT_US: short date '$($dateformat.sShortDate)', long date '$($dateformat.sLongDate)'"; Write-Host -ForeGroundColor red "`nDate format is not expected! Please run the recommended mitigation steps.`n"} else {'DATE_FORMAT_US'; Write-Host -ForeGroundColor green "`nExpected Date format!`n"}
 ```
 
 ### Check the LCM extension version on each node
@@ -107,11 +107,11 @@ The LCM (lifecycle manager) extension is the Azure Arc extension **AzureEdgeLife
 
 | Result | Meaning | Next step |
 | --- | --- | --- |
-| `LCM_EXTENSION_FIXED` | The active extension is 30.2411.2.789 or later and was enabled successfully. | The registry workaround is not needed on this node. If validation fails with `installed version [...] is not equal to the required version`, install the required version as in [Mitigation](#mitigation) Option 1, step 2. If validation still times out, follow [Mitigation](#mitigation) Option 1 from its step 1 once. If it times out again, follow [Verify the fix](#verify-the-fix), step 3. |
-| `LCM_EXTENSION_AFFECTED` | The node has the version with this issue. | Follow [Mitigation](#mitigation) Option 1. Use Option 2 only if you can't install the fixed extension yet. |
+| `LCM_EXTENSION_FIXED` | The active extension is 30.2411.2.789 or later and was enabled successfully. | The registry workaround is not needed on this node. If validation fails with `installed version [...] is not equal to the required version`, install the required version as in [Mitigation](#mitigation) Option 1, step 1. If validation still times out, follow [Mitigation](#mitigation) Option 1 from its step 1 once. If it times out again, follow [Verify the fix](#verify-the-fix), step 3. |
+| `LCM_EXTENSION_AFFECTED` | The node has the version with this issue. | Follow [Mitigation](#mitigation) Option 1. Use Option 2 only if this check still prints `LCM_EXTENSION_AFFECTED` after **Install extensions** in Option 1, step 1, has finished on every machine. |
 | `LCM_EXTENSION_IN_PROGRESS` | An install, update or enable of the extension has not finished. | Wait a few minutes and run the check again. Don't clean up or undo anything until it prints `LCM_EXTENSION_FIXED` or `LCM_EXTENSION_AFFECTED`. If it still prints this after 30 minutes, follow the next step for `LCM_EXTENSION_UNKNOWN`. |
-| `LCM_EXTENSION_FAILED` | The last install, update or enable of the extension failed. The rest of the line shows the version and the error. | Install the extension again as in [Mitigation](#mitigation) Option 1, from step 1 (if the cluster object is already gone, from step 2). If it fails again, open a support case and include this line. Until the extension is fixed, a node whose line shows version 30.2411.1.760 can use Option 2. |
-| `LCM_EXTENSION_UNKNOWN` | The check could not tell which version is active or whether it was enabled successfully. The rest of the line shows what it read. | Check **AzureEdgeLifecycleManager** on the node's **Extensions** page in the Azure portal: its version and status. Treat the node as not fixed until the portal shows version 30.2411.2.789 or later with status **Succeeded**. If the portal shows that the installation failed, install the extension once more as in [Mitigation](#mitigation) Option 1, from step 1 (if the cluster object is already gone, from step 2). If it fails again, open a support case; until then, a node whose portal shows version 30.2411.1.760 can use Option 2. |
+| `LCM_EXTENSION_FAILED` | The last install, update or enable of the extension failed. The rest of the line shows the version and the error. | Install the extension again as in [Mitigation](#mitigation) Option 1, step 1. If it fails again, open a support case and include this line. Until the extension is fixed, a node whose line shows version 30.2411.1.760 can use Option 2. |
+| `LCM_EXTENSION_UNKNOWN` | The check could not tell which version is active or whether it was enabled successfully. The rest of the line shows what it read. | Check **AzureEdgeLifecycleManager** on the node's **Extensions** page in the Azure portal: its version and status. Treat the node as not fixed until the portal shows version 30.2411.2.789 or later with status **Succeeded**. If the portal shows that the installation failed, install the extension once more as in [Mitigation](#mitigation) Option 1, step 1. If it fails again, open a support case; until then, a node whose portal shows version 30.2411.1.760 can use Option 2. |
 | `LCM_EXTENSION_OTHER` | An active version older than 30.2411.1.760. | For a version before 30.2411.1.760, see the [2411.0 article](https://github.com/Azure/AzureLocal-Supportability/blob/main/TSG/Deployment/Triggering-deployment-settings-validation-call-results-in-OperationTimeout-2411-0.md). Otherwise, install the fixed extension as in [Mitigation](#mitigation) Option 1. |
 | `LCM_EXTENSION_NOT_FOUND` | The LCM extension is not installed on this node yet. | This article does not apply until the extension is installed. |
 
@@ -124,15 +124,14 @@ Nodes are not set with Culture/Language settings matching en-US / English (Unite
 
 # Mitigation
 
-Use Option 1 whenever you can. Option 2 is only a workaround for a node that still has LCM Extension 30.2411.1.760 and can't get the fixed extension yet.
+Use Option 1 whenever you can. Option 2 is only a workaround for a node where the version check still prints `LCM_EXTENSION_AFFECTED` after **Install extensions** in Option 1 has finished on every machine: the fixed extension isn't available to this instance yet.
 
 ## Mitigation option 1 (recommended): install the fixed LCM extension from the deployment wizard
 
 Don't use **Update** for **AzureEdgeLifecycleManager** on a machine's **Extensions** page. Microsoft Learn lists it among the extensions that shouldn't be updated manually, because that can cause issues during deployment ([Extensions not supported for manual upgrade](https://learn.microsoft.com/azure/azure-local/manage/arc-extension-management#extensions-not-supported-for-manual-upgrade)). It can also install a later version than the deployment requires, and validation then fails with `Mandatory extension [Lcm controller] installed version [...] is not equal to the required version [...]` ([known issues in Azure Local 24xx releases](https://learn.microsoft.com/azure/azure-local/previous-releases/known-issues-24)).
 
-1. **Operator action.** From the Azure Portal, you only need to cleanup the cluster object in the resource group. Note it will have type Azure Local and has a lock on it which must be removed prior to deletion. You do not need to remove the Arc Machine, Storage Account or Keyvault as they can be reused. Done when the cluster object is no longer listed in the resource group.
-2. **Operator action.** In the Azure portal, an administrator starts the Azure Local deployment wizard again. In the wizard's list of machines, the administrator selects each machine to be clustered and then **Install extensions**. The installation takes about 15 minutes. When it has finished on every machine, the administrator selects **Add machines** to refresh the list and checks that **AzureEdgeLifecycleManager** shows version 30.2411.2.789 or later (the version that **Install extensions** installed) for each machine. Don't validate yet. Done when every machine shows such a version and the check in step 3 prints `LCM_EXTENSION_FIXED` on every node.
-3. On each node, run this check before you validate. It changes nothing. Done when it prints `LCM_EXTENSION_FIXED` on every node. For any other result, follow its row in the [version check](#check-the-lcm-extension-version-on-each-node) table.
+1. **Operator action.** In the Azure portal, an administrator cleans up the cluster object in the resource group, then installs the fixed extension from the deployment wizard. The cluster object has type Azure Local and a lock that must be removed before it can be deleted. You do not need to remove the Arc Machine, Storage Account or Keyvault as they can be reused. If the cluster object is already gone, start with the wizard. The administrator then starts the Azure Local deployment wizard again. In the wizard's list of machines, the administrator selects each machine to be clustered and then **Install extensions**. The installation takes about 15 minutes. When it has finished on every machine, the administrator selects **Add machines** to refresh the list and checks that **AzureEdgeLifecycleManager** shows version 30.2411.2.789 or later (the version that **Install extensions** installed) for each machine. Don't validate yet. Done when the check in step 2 prints `LCM_EXTENSION_FIXED` on every node.
+2. On each node, run this check before you validate. It changes nothing. Done when it prints `LCM_EXTENSION_FIXED` on every node. If it still prints `LCM_EXTENSION_AFFECTED` on a node after **Install extensions** has finished on every machine, the fixed extension isn't available to this instance yet: use Option 2 below. For any other result, follow its row in the [version check](#check-the-lcm-extension-version-on-each-node) table.
 
 ```powershell
 & {
@@ -159,9 +158,9 @@ Don't use **Update** for **AzureEdgeLifecycleManager** on a machine's **Extensio
 }
 ```
 
-4. **Operator action.** In the Azure portal deployment wizard, the administrator selects **Validate selected machines** and continues the deployment. Done when the deployment validation completes without the `OperationTimeout` error.
+3. **Operator action.** In the Azure portal deployment wizard, the administrator selects **Validate selected machines** and continues the deployment. Done when the deployment validation completes without the `OperationTimeout` error.
 
-## Mitigation option 2 (only if the fixed extension can't be installed yet): change the System account's date format
+## Mitigation option 2 (only if the version check still prints LCM_EXTENSION_AFFECTED after Install extensions): change the System account's date format
 
 1. On each node, record the current date formats of the System account. This changes nothing. Save the output: you need it to undo the change.
 
@@ -181,10 +180,9 @@ Set-ItemProperty -Path "Registry::HKEY_USERS\S-1-5-18\Control Panel\Internationa
 Get-Service LcmController | Restart-Service
 ```
 
-3. **Operator action.** In the Azure portal, an administrator cleans up the cluster object in the resource group, as in Option 1, step 1. Done when the cluster object is no longer listed in the resource group.
-4. **Operator action.** In the Azure portal, an administrator starts the Azure Local Deployment Wizard over again. Done when the deployment validation completes without the `OperationTimeout` error.
+3. **Operator action.** In the Azure portal, an administrator cleans up the cluster object in the resource group, as in Option 1, step 1, then starts the Azure Local Deployment Wizard over again and validates. Done when the deployment validation completes without the `OperationTimeout` error.
 
-**Note:** If you did not do step 3 and instead attemp Validation again it will fail with the following error: "Validate Operation is not allowed in Current State [Disconnected] for HciCluster....."
+**Note:** If you validate again without cleaning up the cluster object first, validation fails with the following error: "Validate Operation is not allowed in Current State [Disconnected] for HciCluster....."
 
 ### Undo the date format change
 
@@ -228,7 +226,7 @@ Get-Service LcmController | Restart-Service
 
 # Verify the fix
 
-1. On each node, run the [version check](#check-the-lcm-extension-version-on-each-node) again. After Option 1 it prints `LCM_EXTENSION_FIXED`. After Option 2, run the date format check from [Issue Validation](#issue-validation) too: it should print `Expected Date format!` (in green). If it still prints `Date format is not expected!`, repeat Option 2, step 2, on that node in a Windows PowerShell window opened with **Run as administrator**, and check that both `Set-ItemProperty` commands complete without an error. If the check still prints `Date format is not expected!` after that, open a support case and include the output of the date format check and of Option 2, step 2.
+1. On each node, run the [version check](#check-the-lcm-extension-version-on-each-node) again. After Option 1 it prints `LCM_EXTENSION_FIXED`. After Option 2, run the date format check from [Issue Validation](#issue-validation) too: it should print `DATE_FORMAT_US` (and `Expected Date format!` in green). If it still prints `DATE_FORMAT_NOT_US`, repeat Option 2, step 2, on that node in a Windows PowerShell window opened with **Run as administrator**, and check that both `Set-ItemProperty` commands complete without an error. If the check still prints `DATE_FORMAT_NOT_US` after that, open a support case and include the output of the date format check and of Option 2, step 2.
 2. On each node, confirm that the LCM Controller service is running:
 
 ```powershell
@@ -277,5 +275,5 @@ The `Status` should be `Running`.
 | --- | --- | --- |
 | `NEW_DATE_ERROR` | The service still fails to read a date. Each line after it shows the time (UTC) and the message of one event. | Open a support case and include these lines and the output of the version check and the date format check from each node. |
 | `NO_NEW_DATE_ERROR` | The service has not logged the date error since it started, so the timeout has another cause that this article does not cover. | Open a support case and include the portal error and the output of the version check from each node. |
-| `LCM_SERVICE_NOT_RUNNING` | The LCM Controller service is not running, so validation can't work on this node. If the check could not read the service's state, the rest of the line shows why. | Run `Start-Service LcmController`. Then clean up the cluster object and start the deployment wizard again, as in [Mitigation](#mitigation) Option 1, steps 1 and 2 (or Option 2, steps 3 and 4), validate, and if validation times out again, run this check again. If the service doesn't stay running, open a support case. |
+| `LCM_SERVICE_NOT_RUNNING` | The LCM Controller service is not running, so validation can't work on this node. If the check could not read the service's state, the rest of the line shows why. | Run `Start-Service LcmController`. Then clean up the cluster object and start the deployment wizard again, as in [Mitigation](#mitigation) Option 1, step 1 (or Option 2, step 3), validate, and if validation times out again, run this check again. If the service doesn't stay running, open a support case. |
 | `EVENT_LOG_NOT_READ` | The check could not read the LCM Controller event log. The rest of the line shows why. | Run the check again in a Windows PowerShell window opened with **Run as administrator**. If it still prints this, open a support case and include this line. |
