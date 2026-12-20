@@ -185,10 +185,74 @@ The Storage Adapter has multiple IP addresses configured on the adapter, but tho
     * For converged storage configuration, it should be adapter(s) with name "vSMB(CONVERGED_INTENTNAME#pNICNAME)" (like "vSMB(mgmtcomputestorage#storage1)", "vSMB(mgmtcomputestorage#storage2)", etc.).
 
     Will use `<STORAGE Adapter Name>` in below to refer the storage adapters.
-2. You could check the current IP of the storage adapters using below cmdlet call on all nodes:
-    ```powershell
-    Get-NetIPAddress -InterfaceAlias "<STORAGE Adapter Name>" | ft InterfaceAlias, IPAddress, PrefixLength
-    ```
+2. Check the current IPs of the storage adapters. Run this check on __each node__. It finds the storage adapters of this node from the storage intent, so you do not need to type their names, and it changes nothing:
+   ```powershell
+   & {
+       $intents = @(Get-NetIntent -ErrorAction Stop | Where-Object { $_.IsStorageIntentSet })
+       if ($intents.Count -eq 0) {
+           Write-Output 'NO_STORAGE_INTENT'
+           return
+       }
+       $lines = @()
+       $failed = $false
+       $noIp = $false
+       $mismatch = $false
+       foreach ($intent in $intents) {
+           # NetAdapterNamesAsList can be a list or one comma-separated string.
+           $nics = @(@($intent.NetAdapterNamesAsList) | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+           if ($nics.Count -eq 0) {
+               $failed = $true
+               $lines += "  intent $($intent.IntentName): lists no adapters"
+               continue
+           }
+           foreach ($nic in $nics) {
+               # A converged intent (storage with management or compute) carries the storage IP on vSMB(<intent>#<adapter>);
+               # a storage-only intent carries it on the adapter itself. The required adapter must exist.
+               if ($intent.IsManagementIntentSet -or $intent.IsComputeIntentSet) {
+                   $alias = "vSMB($($intent.IntentName)#$nic)"
+               } else {
+                   $alias = $nic
+               }
+               try {
+                   $null = Get-NetAdapter -Name $alias -ErrorAction Stop
+                   $ips = @(Get-NetIPAddress -InterfaceAlias $alias -AddressFamily IPv4 -ErrorAction Stop |
+                       Where-Object { $_.IPAddress -notlike '169.254.*' })
+               } catch {
+                   if ("$($_.CategoryInfo.Category)" -eq 'ObjectNotFound' -and $_.Exception.Message -like '*MSFT_NetIPAddress*') {
+                       $ips = @()
+                   } else {
+                       $failed = $true
+                       $lines += "  ${alias}: couldn't be read: $($_.Exception.Message)"
+                       continue
+                   }
+               }
+               # At least one address must be usable (Preferred); all of them count for the subnet check.
+               if (@($ips | Where-Object { "$($_.AddressState)" -eq 'Preferred' }).Count -eq 0) { $noIp = $true }
+               $subnets = @($ips | ForEach-Object {
+                   $bits = -join (([Net.IPAddress]::Parse($_.IPAddress)).GetAddressBytes() | ForEach-Object { [Convert]::ToString($_, 2).PadLeft(8, '0') })
+                   "$($bits.Substring(0, $_.PrefixLength))/$($_.PrefixLength)"
+               } | Sort-Object -Unique)
+               if ($subnets.Count -gt 1) { $mismatch = $true }
+               $lines += "  ${alias}: $(@($ips | ForEach-Object { "$($_.IPAddress)/$($_.PrefixLength) ($($_.AddressState))" }) -join ', ')"
+           }
+       }
+       if ($failed) { Write-Output 'STORAGE_ADAPTER_CHECK_FAILED' }
+       elseif ($mismatch) { Write-Output 'STORAGE_SUBNET_MISMATCH_REMAINS' }
+       elseif ($noIp) { Write-Output 'STORAGE_ADAPTER_NO_VALID_IP' }
+       else { Write-Output 'STORAGE_ADAPTER_SUBNET_OK' }
+       $lines | ForEach-Object { Write-Output $_ }
+   }
+   ```
+   It prints one result, then one line for each storage adapter with its addresses:
+
+   | Result | What it means |
+   |---|---|
+   | `STORAGE_ADAPTER_SUBNET_OK` | Every storage adapter of the storage intent exists, has at least one `Preferred` IPv4 address that isn't `169.254.x.x`, and has all its addresses in one subnet. |
+   | `STORAGE_SUBNET_MISMATCH_REMAINS` | At least one storage adapter has addresses in more than one subnet. |
+   | `STORAGE_ADAPTER_NO_VALID_IP` | At least one storage adapter has no `Preferred` IPv4 address other than `169.254.x.x`; the lines show each address and its state. `Duplicate` means another device on the network uses the address, so change one of them. `Tentative` means Windows is still checking the address; run the check again in a minute. With no address or only `169.254.x.x`, see [If you are using AutoIP for your storage adapters](#if-you-are-using-autoip-for-your-storage-adapters). |
+   | `STORAGE_ADAPTER_CHECK_FAILED` | A required storage adapter is missing or couldn't be read (on a converged intent, the `vSMB(<intent name>#<adapter name>)` adapter), or the intent lists no adapters, so nothing is proven. The lines after it say which. |
+   | `NO_STORAGE_INTENT` | No network intent on this node carries storage. Check the intents with `Get-NetIntent`. |
+
 3. Verify the storage adapter IP configuration on __all nodes of the cluster__:
     * Please check the IP of the storage adapter and then remove only the IP that you do NOT need anymore.
       Make sure to run this on __all the nodes__.
@@ -196,6 +260,14 @@ The Storage Adapter has multiple IP addresses configured on the adapter, but tho
       Remove-NetIPAddress -InterfaceAlias "<STORAGE Adapter Name>" -AddressFamily IPv4 -IPAddress "<IP TO REMOVE>" -Confirm:$false
       ```
     Also, make sure you run this "Remove-NetIPAddress" cmdlet for __all the storage adapters__ in the system.
+
+    Then run the check in step 2 again on each node:
+
+    | Result | What to do |
+    |---|---|
+    | `STORAGE_ADAPTER_SUBNET_OK` on every node | Go to step 4. |
+    | `STORAGE_SUBNET_MISMATCH_REMAINS` | An address in the wrong subnet is still there. Remove the address its list shows in the wrong subnet with the command above, then run the step 2 check once more. If it still prints `STORAGE_SUBNET_MISMATCH_REMAINS`, don't run step 4; contact Microsoft Support with the output. |
+    | Any other result | Don't run step 4. Act on the result as step 2 describes, or contact Microsoft Support with the output. |
 
 4. Run below script to make sure the storage intent is back to healthy state. This needs to be run only once on __one node of the cluster__:
     ```powershell
@@ -208,7 +280,7 @@ The Storage Adapter has multiple IP addresses configured on the adapter, but tho
     }
     ```
 
-5. Now try to run "Get-NetIPAddress" again, if you find multiple IP for one storage adapter again, then most likely you are using AutoIP
+5. Now run the check in step 2 again on each node. If it prints `STORAGE_SUBNET_MISMATCH_REMAINS` again, then most likely you are using AutoIP
    * Verify the storage intent automatic IP generation setting on __one node of the cluster__:
      ```powershell
      $storageIntent = Get-NetIntent | Where-Object {$_.IsStorageIntentSet -eq $true}
