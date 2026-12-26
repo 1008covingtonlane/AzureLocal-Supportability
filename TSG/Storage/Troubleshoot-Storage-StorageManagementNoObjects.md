@@ -467,7 +467,7 @@ The restart doesn't change configuration, so there is nothing to undo. If smphos
 
 ## Verification
 
-Run [Step 1](#step-1-compare-the-cluster-pool-with-the-storage-management-view) again on the machine you fixed.
+Run [Step 1](#step-1-compare-the-cluster-pool-with-the-storage-management-view) once more on the machine you fixed. If it doesn't print `SMAPI_VIEW_OK`, go to [Escalation](#escalation-and-evidence-package).
 
 | Verification target | Command or surface | Expected success criteria | If it does not pass |
 | --- | --- | --- | --- |
