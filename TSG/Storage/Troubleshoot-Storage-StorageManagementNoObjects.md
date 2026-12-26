@@ -490,7 +490,7 @@ This block changes nothing. It counts the storage objects this machine returns, 
     if (Wait-Job -Job $job -Timeout 120) {
         try {
             $r = Receive-Job -Job $job -ErrorAction Stop
-            if ([string]$job.State -eq 'Completed' -and $r.Pools -ge 1 -and $r.Subsystems -ge 1) { 'STORAGE_OBJECTS_OK' } else { 'STORAGE_OBJECTS_MISSING' }
+            if ([string]$job.State -eq 'Completed' -and $r.Subsystems -ge 1 -and $r.Pools -ge 1 -and $r.Disks -ge 1) { 'STORAGE_OBJECTS_OK' } else { 'STORAGE_OBJECTS_MISSING' }
             'Subsystems: ' + $r.Subsystems
             'Pools (not primordial): ' + $r.Pools
             'Virtual disks: ' + $r.Disks
