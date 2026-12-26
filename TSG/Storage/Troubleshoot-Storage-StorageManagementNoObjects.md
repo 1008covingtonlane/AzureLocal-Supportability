@@ -53,7 +53,7 @@
 | Fastest safe next action | [Step 1](#step-1-compare-the-cluster-pool-with-the-storage-management-view): run the read-only comparison check on every machine. |
 | Estimated duration | 10 minutes to diagnose, 5 minutes to mitigate |
 | Effect on workloads | None expected. The fix restarts a management service; it does not take the pool, volumes, or VMs offline. |
-| Escalate immediately if | [Step 2](#step-2-check-for-storage-data-path-stalls) prints `DATAPATH_STALLS_FOUND`, the clustered pool is not Online, or the condition returns after the fix. |
+| Escalate immediately if | [Step 2](#step-2-check-for-storage-data-path-stalls) prints `DATAPATH_STALLS_RECENT` (don't restart smphost), the clustered pool is not Online, or the condition returns after the fix. Also escalate `DATAPATH_STALLS_PAST`, after the fix. |
 
 ## Symptoms and scope
 
@@ -102,7 +102,7 @@ Service 'Microsoft Storage Spaces SMP (smphost)' cannot be stopped due to the fo
 | --- | --- | --- | --- | --- |
 | Permissions | Open PowerShell with **Run as administrator** on the affected machine. | The session is elevated. | You can't open an elevated session on the machine. | Customer IT |
 | Cluster health | [Step 1](#step-1-compare-the-cluster-pool-with-the-storage-management-view), and the gate at the start of [Step 3](#step-3-restart-the-smphost-service-on-the-affected-machine) | `SMAPI_VIEW_EMPTY` or `SMAPI_QUERY_FAILED` on the affected machine; every node `Up`, every clustered pool resource and every CSV `Online` | `CLUSTER_POOL_NOT_ONLINE`, `CLUSTER_NOT_READY` or `CLUSTER_STATE_UNKNOWN`: the cluster or pool itself has a problem. Don't restart smphost. | Cluster admin |
-| Storage data path | [Step 2](#step-2-check-for-storage-data-path-stalls) | `DATAPATH_STALLS_NONE` | `DATAPATH_STALLS_FOUND`: escalate. You can still restore the management view, but it doesn't fix the stalls. | Cluster admin, Microsoft CSS |
+| Storage data path | [Step 2](#step-2-check-for-storage-data-path-stalls) on every machine | `DATAPATH_STALLS_NONE`, or `DATAPATH_STALLS_PAST` (stalls only more than 30 minutes ago) | `DATAPATH_STALLS_RECENT` or `DATAPATH_CHECK_INCOMPLETE`: don't run Step 3; escalate. After `DATAPATH_STALLS_PAST`, Step 3 may run, and you also escalate the past stalls. | Cluster admin, Microsoft CSS |
 | Other operations | Confirm that no solution update, add-node, or repair operation is running on the cluster. | Nothing is running. | An operation is running: wait until it ends. | Cluster admin |
 
 ## Diagnosis
@@ -197,19 +197,31 @@ spaceport Running      Boot
 
 ### Step 2: Check for storage data-path stalls
 
-An empty or hung storage management view has been seen at the same time as storage I/O stalls on a CSV. This check looks for those stalls on this machine over the last 24 hours. It changes nothing. Run it on every machine of the cluster.
+An empty or hung storage management view has been seen at the same time as storage I/O stalls on a CSV. The smphost condition can last after the stalls end. This check looks for those stalls on this machine over the last 24 hours, and separately over the last 30 minutes. It reads each log only if the log is enabled, and it changes nothing. Run it on every machine of the cluster.
 
 ```powershell
 & {
     $windowMs = 86400000
+    $recentSince = (Get-Date).ToUniversalTime().AddMinutes(-30)
     $checks = @(
-        @{ Log = 'Microsoft-Windows-Hyper-V-StorageVSP-Admin'; Ids = @(9, 302) },
-        @{ Log = 'Microsoft-Windows-Hyper-V-Worker-Admin'; Ids = @(18524, 18526) }
+        @{ Log = 'Microsoft-Windows-Hyper-V-StorageVSP-Admin'; Ids = @(9, 302); StallIds = @(9, 302) },
+        @{ Log = 'Microsoft-Windows-Hyper-V-Worker-Admin'; Ids = @(18524, 18526); StallIds = @(18524) }
     )
     $found = 0
+    $recent = 0
     $incomplete = @()
     $lines = @()
     foreach ($c in $checks) {
+        try {
+            $logInfo = Get-WinEvent -ListLog $c.Log -ErrorAction Stop
+        } catch {
+            $incomplete += $c.Log + ': ' + $_.Exception.Message
+            continue
+        }
+        if (-not $logInfo.IsEnabled) {
+            $incomplete += $c.Log + ': the log is disabled, so it records no events. This check does not enable it.'
+            continue
+        }
         $idFilter = ($c.Ids | ForEach-Object { 'EventID=' + $_ }) -join ' or '
         $xpath = '*[System[(' + $idFilter + ') and TimeCreated[timediff(@SystemTime) <= ' + $windowMs + ']]]'
         try {
@@ -222,7 +234,9 @@ An empty or hung storage management view has been seen at the same time as stora
                 continue
             }
         }
-        $found += $events.Count
+        $stalls = @($events | Where-Object { $c.StallIds -contains $_.Id })
+        $found += $stalls.Count
+        $recent += @($stalls | Where-Object { $_.TimeCreated.ToUniversalTime() -ge $recentSince }).Count
         foreach ($g in ($events | Group-Object Id)) {
             $newest = $g.Group | Sort-Object TimeCreated -Descending | Select-Object -First 1
             $oldest = $g.Group | Sort-Object TimeCreated | Select-Object -First 1
@@ -235,9 +249,11 @@ An empty or hung storage management view has been seen at the same time as stora
                 $text.Substring(0, [Math]::Min(200, $text.Length))
         }
     }
-    if ($found -gt 0) { 'DATAPATH_STALLS_FOUND' }
+    if ($recent -gt 0) { 'DATAPATH_STALLS_RECENT' }
     elseif ($incomplete.Count -gt 0) { 'DATAPATH_CHECK_INCOMPLETE' }
+    elseif ($found -gt 0) { 'DATAPATH_STALLS_PAST' }
     else { 'DATAPATH_STALLS_NONE' }
+    'Stall events in the last 30 minutes: ' + $recent + '; in the last 24 hours: ' + $found
     $lines
     $incomplete
 }
@@ -245,9 +261,10 @@ An empty or hung storage management view has been seen at the same time as stora
 
 | Result | What it means | What to do |
 | --- | --- | --- |
-| `DATAPATH_STALLS_NONE` | No storage I/O stall or VM critical-error pause was logged on this machine in the last 24 hours. | Go to [Mitigation](#mitigation). |
-| `DATAPATH_STALLS_FOUND` | Hyper-V logged I/O that took more than 30 seconds (Event ID 9 or 302), or paused a VM for a critical error (Event ID 18524, resumed with 18526). The I/O events name the virtual disk file, not a physical drive. | Go to [Escalation](#escalation-and-evidence-package) with this output. You may still run [Mitigation](#mitigation) to restore storage management, but it doesn't fix the stalls. |
-| `DATAPATH_CHECK_INCOMPLETE` | A log couldn't be read. | This is not evidence that there were no stalls. Read the named log in Event Viewer, then continue. |
+| `DATAPATH_STALLS_RECENT` | Hyper-V logged I/O that took more than 30 seconds (Event ID 9 or 302) or paused a VM for a critical error (Event ID 18524) in the last 30 minutes. The I/O events name the virtual disk file, not a physical drive. | Storage I/O is stalling now or recently. Don't run Step 3. Go to [Escalation](#escalation-and-evidence-package) with this output. |
+| `DATAPATH_CHECK_INCOMPLETE` | A log is disabled or couldn't be read, so stalls can't be ruled out. The output names the log. This check doesn't enable a log. | Don't run Step 3. Go to [Escalation](#escalation-and-evidence-package). |
+| `DATAPATH_STALLS_PAST` | Stall events exist in the last 24 hours, but none in the last 30 minutes. | Go to [Mitigation](#mitigation). The smphost condition can outlast the stalls, and the restart can still clear it. Also go to [Escalation](#escalation-and-evidence-package) for the past stalls: the restart doesn't fix them. |
+| `DATAPATH_STALLS_NONE` | No storage I/O stall or VM critical-error pause was logged on this machine in the last 24 hours. Event ID 18526 (VM resumed) alone doesn't count. | Go to [Mitigation](#mitigation). |
 
 ### Where this failure appears
 
@@ -282,13 +299,15 @@ Windows Admin Center in the Azure portal isn't available on a default deployment
 
 ## Mitigation
 
-Run the mitigation only when Step 1 printed `SMAPI_VIEW_EMPTY` or `SMAPI_QUERY_FAILED` on this machine and the preconditions are met. Run it on one affected machine at a time.
+Run the mitigation only when Step 1 printed `SMAPI_VIEW_EMPTY` or `SMAPI_QUERY_FAILED` on this machine, Step 2 printed `DATAPATH_STALLS_NONE` or `DATAPATH_STALLS_PAST`, and the preconditions are met. Run it on one affected machine at a time.
 
 ### Step 3: Restart the smphost service on the affected machine
 
-**Changes:** restarts the Microsoft Storage Spaces SMP (smphost) service on this machine only, then refreshes the storage provider cache. The step first checks that every node is Up and every clustered pool resource and CSV is Online, and that it can read the smphost service and its process. It stops without a change if any of these checks fails, or if another service shares the smphost process. Storage management commands running on this machine at that moment fail. The pool, the virtual disks, the CSVs, and VM storage I/O are not changed.
+**Changes:** restarts the Microsoft Storage Spaces SMP (smphost) service on this machine only, then refreshes the storage provider cache. The step first checks that every node is Up and every clustered pool resource and CSV is Online, that no storage stall was logged on this machine in the last 30 minutes, and that it can read the smphost service and its process. It stops without a change if any of these checks fails, or if another service shares the smphost process. Storage management commands running on this machine at that moment fail. The pool, the virtual disks, the CSVs, and VM storage I/O are not changed.
 
-The block finishes within about four minutes. When smphost has stopped responding, `Restart-Service` reports that the service "cannot be stopped"; the Service Control Manager then replaces the service process, and the block confirms that by comparing the process ID.
+**Plan for:** storage-management operations on this machine (management tools, monitoring agents, and scripts that query storage) fail during the restart. Wait until they finish, and run them again after the restart. VM storage I/O isn't affected, so no VM drain is needed.
+
+The block finishes within about four minutes: each wait in it has a time limit. When smphost has stopped responding, `Restart-Service` reports that the service "cannot be stopped"; the Service Control Manager then replaces the service process, and the block confirms that by comparing the process ID.
 
 ```powershell
 & {
@@ -310,6 +329,28 @@ The block finishes within about four minutes. When smphost has stopped respondin
         'CLUSTER_NOT_READY'
         'Not every node is Up and every pool resource and CSV Online: ' + ($notReady -join '; ') + '. Nothing was changed.'
         return
+    }
+    $stallLogs = @(
+        @{ Log = 'Microsoft-Windows-Hyper-V-StorageVSP-Admin'; XPath = '*[System[(EventID=9 or EventID=302) and TimeCreated[timediff(@SystemTime) <= 1800000]]]' },
+        @{ Log = 'Microsoft-Windows-Hyper-V-Worker-Admin'; XPath = '*[System[(EventID=18524) and TimeCreated[timediff(@SystemTime) <= 1800000]]]' }
+    )
+    foreach ($l in $stallLogs) {
+        $n = 0
+        try {
+            if (-not (Get-WinEvent -ListLog $l.Log -ErrorAction Stop).IsEnabled) { throw ($l.Log + ' is disabled, so it records no events.') }
+            $n = @(Get-WinEvent -LogName $l.Log -FilterXPath $l.XPath -MaxEvents 1 -ErrorAction Stop).Count
+        } catch {
+            if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') {
+                'DATAPATH_CHECK_INCOMPLETE'
+                'Could not read ' + $l.Log + ': ' + $_.Exception.Message + ' Nothing was changed.'
+                return
+            }
+        }
+        if ($n -gt 0) {
+            'DATAPATH_STALLS_RECENT'
+            $l.Log + ' logged a storage stall in the last 30 minutes. Nothing was changed.'
+            return
+        }
     }
     $filter = 'Name=''smphost'''
     try {
@@ -344,7 +385,18 @@ The block finishes within about four minutes. When smphost has stopped respondin
         $stopNote = 'Restart-Service did not finish in 60 seconds.'
     }
     Remove-Job -Job $job -Force
-    Start-Service -Name smphost -ErrorAction SilentlyContinue
+    try {
+        $sc = Get-Service -Name smphost -ErrorAction Stop
+        if ([string]$sc.Status -ne 'Running') {
+            if ([string]$sc.Status -eq 'Stopped') { $sc.Start() }
+            $sc.WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+        }
+    } catch {
+        'SMPHOST_START_FAILED'
+        'smphost did not reach Running within 30 seconds: ' + $_.Exception.Message
+        $stopNote
+        return
+    }
     $job = Start-Job -ScriptBlock { Update-StorageProviderCache -DiscoveryLevel Full -ErrorAction Stop }
     $refreshed = $false
     $refreshNote = 'Storage provider cache refresh finished.'
@@ -378,6 +430,9 @@ The block finishes within about four minutes. When smphost has stopped respondin
 | `CLUSTER_STATE_UNKNOWN` | The step couldn't read the cluster state. Nothing was changed. | Go to [Escalation](#escalation-and-evidence-package). |
 | `SMPHOST_STATE_UNKNOWN` | The step couldn't read the smphost service or its process. Nothing was changed. | Go to [Escalation](#escalation-and-evidence-package). |
 | `SMPHOST_NOT_RUNNING` | smphost has no process. Nothing was changed. | Go to [Rollback](#rollback) to start it, then run [Step 1](#step-1-compare-the-cluster-pool-with-the-storage-management-view) once more. If it doesn't print `SMAPI_VIEW_OK`, go to [Escalation](#escalation-and-evidence-package). |
+| `DATAPATH_STALLS_RECENT` | A storage stall was logged on this machine in the last 30 minutes. Nothing was changed. | Don't restart smphost. Go to [Escalation](#escalation-and-evidence-package). |
+| `DATAPATH_CHECK_INCOMPLETE` | A stall log is disabled or couldn't be read. Nothing was changed. | Go to [Escalation](#escalation-and-evidence-package). |
+| `SMPHOST_START_FAILED` | smphost didn't reach Running within 30 seconds after the restart attempt. The output keeps the error. | Go to [Rollback](#rollback), then [Escalation](#escalation-and-evidence-package). |
 | `SMPHOST_SHARED_PROCESS` | Another service shares the smphost process on this machine. Nothing was changed. | Don't end the process. Go to [Escalation](#escalation-and-evidence-package). |
 
 ## Rollback
@@ -386,7 +441,7 @@ The restart doesn't change configuration, so there is nothing to undo. If smphos
 
 | Mitigation step | Trigger to roll back | Rollback action | Expected rollback output | Verification after rollback |
 | --- | --- | --- | --- | --- |
-| Step 3 | Step 3 printed `SMPHOST_NOT_RESTARTED` or `SMPHOST_NOT_RUNNING` | Start the service with the block below. | `Running` | Run Step 1 once more. If it doesn't print `SMAPI_VIEW_OK`, go to [Escalation](#escalation-and-evidence-package). |
+| Step 3 | Step 3 printed `SMPHOST_NOT_RESTARTED`, `SMPHOST_START_FAILED` or `SMPHOST_NOT_RUNNING` | Start the service with the block below. | `Running` | Run Step 1 once more. If it doesn't print `SMAPI_VIEW_OK`, go to [Escalation](#escalation-and-evidence-package). |
 
 **Changes:** starts the smphost service on this machine if it is stopped. Nothing else changes.
 
@@ -422,7 +477,8 @@ Then run the tool that failed (health collection, the monitoring agent, or the u
 
 Escalate to Microsoft Support when any of these is true:
 
-- Step 2 printed `DATAPATH_STALLS_FOUND`. Storage I/O stalls need their own investigation, and restarting smphost doesn't fix them.
+- Step 2 printed `DATAPATH_STALLS_RECENT` or `DATAPATH_CHECK_INCOMPLETE`. Don't restart smphost first.
+- Step 2 printed `DATAPATH_STALLS_PAST`. Escalate after the fix: storage I/O stalls need their own investigation, and restarting smphost doesn't fix them.
 - Step 1 still prints `SMAPI_VIEW_EMPTY` or `SMAPI_QUERY_FAILED` after Step 3.
 - The condition returns on the same machine within 24 hours.
 - Step 1 printed `CLUSTER_POOL_NOT_ONLINE` or `CLUSTER_STATE_UNKNOWN`.
