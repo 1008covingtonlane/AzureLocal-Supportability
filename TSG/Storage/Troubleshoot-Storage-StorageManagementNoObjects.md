@@ -53,7 +53,7 @@
 | Fastest safe next action | [Step 1](#step-1-compare-the-cluster-pool-with-the-storage-management-view): run the read-only comparison check on every machine. |
 | Estimated duration | 10 minutes to diagnose, 5 minutes to mitigate |
 | Effect on workloads | None expected. The fix restarts a management service; it does not take the pool, volumes, or VMs offline. |
-| Escalate immediately if | [Step 2](#step-2-check-for-storage-data-path-stalls) prints `DATAPATH_STALLS_RECENT` (don't restart smphost), the clustered pool is not Online, or the condition returns after the fix. Also escalate `DATAPATH_STALLS_PAST`, after the fix. |
+| Escalate immediately if | [Step 2](#step-2-check-for-storage-data-path-stalls) prints `DATAPATH_STALLS_RECENT` (don't restart smphost), the clustered pool is not Online, or the condition returns after the fix. Also escalate `DATAPATH_STALLS_PAST`, after the fix. Also escalate if the machine left active cluster membership (Failover Clustering Event ID 1135). |
 
 ## Symptoms and scope
 
@@ -272,7 +272,7 @@ An empty or hung storage management view has been seen at the same time as stora
 | --- | --- | --- |
 | PowerShell on an Azure Local node | shown | On the affected machine, Step 1 prints `SMAPI_VIEW_EMPTY` or `SMAPI_QUERY_FAILED`. `Get-StoragePool -IsPrimordial $false` returns `No MSFT_StoragePool objects found with property 'IsPrimordial' equal to 'False'.` or hangs, while `Get-ClusterResource` shows the `Storage Pool` resource Online. Other machines of the cluster can return the pool normally. |
 | Azure portal | not-evident | No signal: the portal shows no alert, health change or failed operation for this condition, because the cluster resources stay Online and no Azure operation fails. Scope checked: the Azure Local instance as a whole (all machines, while one machine had the condition): its **Overview** (Alerts 0 at every level, **Health status** `---`, no storage banner, **Azure connection** Connected) and **Activity log** (routine entries only), during a stall that had been active for 14 minutes and over the 6 hours before. The instance syncs with Azure about once an hour, so a stall that lasts past a sync was not checked. |
-| Windows event logs | shown | When smphost stops responding, the **System** log on the affected machine has **Service Control Manager** Event ID **7011** ("A timeout (30000 milliseconds) was reached while waiting for a transaction response from the smphost service.") every 30 seconds, then Event ID **7046** ("The following service has repeatedly stopped responding to service control requests: Microsoft Storage Spaces SMP"). When the provider starts again, **Microsoft-Windows-StorageManagement/Operational** has Event ID **2023** ("Successfully initialized the Storage Management Provider."). A related storage data-path stall shows in **Microsoft-Windows-Hyper-V-StorageVSP-Admin** Event ID **9** or **302** ("An IO took more than 30000 ms to complete") and **Microsoft-Windows-Hyper-V-Worker-Admin** Event ID **18524** / **18526**. When the stall lasts more than 10 minutes, **Microsoft-Windows-FailoverClustering/Operational** on the affected machine also has Event ID **5268** ("Too many ClusterMrr API requests are outstanding on this node.") and **5269** ("ClusterMrr API request handler timed out on this node." with `Component: CLUSTER_MRR_COMPONENT_SPACES`). |
+| Windows event logs | shown | When smphost stops responding, the **System** log on the affected machine has **Service Control Manager** Event ID **7011** ("A timeout (30000 milliseconds) was reached while waiting for a transaction response from the smphost service.") every 30 seconds, then Event ID **7046** ("The following service has repeatedly stopped responding to service control requests: Microsoft Storage Spaces SMP"). When the provider starts again, **Microsoft-Windows-StorageManagement/Operational** has Event ID **2023** ("Successfully initialized the Storage Management Provider."). A related storage data-path stall shows in **Microsoft-Windows-Hyper-V-StorageVSP-Admin** Event ID **9** or **302** ("An IO took more than 30000 ms to complete") and **Microsoft-Windows-Hyper-V-Worker-Admin** Event ID **18524** / **18526**. When the stall lasts more than 10 minutes, **Microsoft-Windows-FailoverClustering/Operational** on the affected machine also has Event ID **5268** ("Too many ClusterMrr API requests are outstanding on this node.") and **5269** ("ClusterMrr API request handler timed out on this node." with `Component: CLUSTER_MRR_COMPONENT_SPACES`). If the stall lasts more than about 20 minutes, the **System** log can also have **Microsoft-Windows-FailoverClustering** Event ID **1135** (a node removed from active cluster membership). |
 | Cluster logs using Get-ClusterLog | shown | When the stall lasts more than 10 minutes, the cluster log of the affected machine (run `Get-ClusterLog -Node $env:COMPUTERNAME` on it; it writes a new `Cluster.log` under `C:\Windows\Cluster\Reports`) has `[STM] ProcessMessageWorker: message stm/ClusterMrr for CLUSTER_MRR_COMPONENT_SPACES timed out after 600 seconds, sending empty reply` and `[UserModeMonitor-Timeout] Health Monitoring Failure: The component stm/ClusterMrr has not reported progress in the last 600000 milliseconds.` Before 10 minutes it has no entry for the stall. |
 | Windows Failover Cluster Manager | absent | Not characterized. |
 | Windows Admin Center (standalone host) | shown | Connect to the affected machine. **Events** shows the **System** log entry from **Service Control Manager**, Event ID **7011**: "A timeout (30000 milliseconds) was reached while waiting for a transaction response from the smphost service." This comes from the data Windows Admin Center's own tool scripts return on a node, not from a view of the rendered page. |
@@ -290,6 +290,7 @@ Windows Admin Center in the Azure portal isn't available on a default deployment
 | CONFIRMED | `Restart-Service smphost` reported "cannot be stopped". Right after it, with a full cache refresh, the machine returned its subsystems, pool, and virtual disks again. | The same machines | This is why the mitigation restarts smphost, then refreshes the cache, then checks the process ID. |
 | CONFIRMED | When smphost stops responding, the Service Control Manager logs Event ID 7011 every 30 seconds and Event ID 7046. Restarting it then prints the same "cannot be stopped" text, and the service comes back in a new process. | System log and the mitigation output | This is how to tell from the event log that smphost stopped responding. |
 | CONFIRMED | When the stall lasts more than 10 minutes, the cluster log and the FailoverClustering/Operational log record that the cluster's Storage Spaces request handler (`CLUSTER_MRR_COMPONENT_SPACES`) timed out after 600 seconds and sent an empty reply. | Cluster log and Event IDs 5268 and 5269 on the affected machine | A long stall is visible to the Cluster service. Fix it promptly. |
+| CONFIRMED | A stall of about 24 minutes led the cluster to remove the machine from active membership about 21 minutes in (Event ID 1135 from Failover Clustering in the System log). One volume was briefly Detached, then recovered. | System log and `Get-VirtualDisk` on the cluster | A long stall affects the cluster, not only management. Act promptly. |
 | CONFIRMED | On one cluster, the empty view began in the same minute as storage I/O stalls on a CSV: Hyper-V StorageVSP Event IDs 9 and 302 ("An IO took more than 30000 ms to complete") and VM critical-error pauses (Event ID 18524). | Hyper-V event logs on the cluster | A data-path stall can be present at the same time, and needs its own investigation. |
 | INFERRED | The storage management provider hosted by smphost on that machine stopped answering. | The fix that worked restarts only smphost. | It explains why the cluster stays Online: the Cluster service does not depend on smphost. |
 | UNVERIFIABLE | Whether the cluster's empty reply after the 600-second timeout explains the empty view (0 objects) rather than a hang. | No source links the two. | Both forms are detected the same way and fixed the same way. |
@@ -298,6 +299,9 @@ Windows Admin Center in the Azure portal isn't available on a default deployment
 **Disproving check:** if Step 1 prints `SMAPI_VIEW_OK`, or `CLUSTER_POOL_NOT_ONLINE`, this guide doesn't apply.
 
 ## Mitigation
+
+> [!WARNING]
+> Act promptly. A stall that lasts more than about 20 minutes can lead the cluster to remove the machine from active membership (Failover Clustering Event ID 1135), and volumes can briefly detach.
 
 Run the mitigation only when Step 1 printed `SMAPI_VIEW_EMPTY` or `SMAPI_QUERY_FAILED` on this machine, Step 2 printed `DATAPATH_STALLS_NONE` or `DATAPATH_STALLS_PAST`, and the preconditions are met. Run it on one affected machine at a time.
 
@@ -441,13 +445,24 @@ The restart doesn't change configuration, so there is nothing to undo. If smphos
 
 | Mitigation step | Trigger to roll back | Rollback action | Expected rollback output | Verification after rollback |
 | --- | --- | --- | --- | --- |
-| Step 3 | Step 3 printed `SMPHOST_NOT_RESTARTED`, `SMPHOST_START_FAILED` or `SMPHOST_NOT_RUNNING` | Start the service with the block below. | `Running` | Run Step 1 once more. If it doesn't print `SMAPI_VIEW_OK`, go to [Escalation](#escalation-and-evidence-package). |
+| Step 3 | Step 3 printed `SMPHOST_NOT_RESTARTED`, `SMPHOST_START_FAILED` or `SMPHOST_NOT_RUNNING` | Start the service with the block below. It waits at most 30 seconds. | `SMPHOST_RUNNING`. `SMPHOST_START_FAILED` keeps the error: go to [Escalation](#escalation-and-evidence-package). | Run Step 1 once more. If it doesn't print `SMAPI_VIEW_OK`, go to [Escalation](#escalation-and-evidence-package). |
 
 **Changes:** starts the smphost service on this machine if it is stopped. Nothing else changes.
 
 ```powershell
-Start-Service -Name smphost -ErrorAction Stop
-(Get-Service -Name smphost).Status
+& {
+    try {
+        $sc = Get-Service -Name smphost -ErrorAction Stop
+        if ([string]$sc.Status -eq 'Stopped') { $sc.Start() }
+        if ([string]$sc.Status -ne 'Running') { $sc.WaitForStatus('Running', [TimeSpan]::FromSeconds(30)) }
+        $sc.Refresh()
+        'SMPHOST_RUNNING'
+        'smphost status: ' + $sc.Status
+    } catch {
+        'SMPHOST_START_FAILED'
+        'smphost did not reach Running within 30 seconds: ' + $_.Exception.Message
+    }
+}
 ```
 
 ## Verification
@@ -457,17 +472,38 @@ Run [Step 1](#step-1-compare-the-cluster-pool-with-the-storage-management-view) 
 | Verification target | Command or surface | Expected success criteria | If it does not pass |
 | --- | --- | --- | --- |
 | Original detector | Step 1 | `SMAPI_VIEW_OK` | Don't run Step 3 again. Go to [Escalation](#escalation-and-evidence-package). |
-| Storage objects | `Get-StorageSubSystem`, `Get-StoragePool -IsPrimordial $false`, `Get-VirtualDisk` | Each returns the same objects as on the other machines of the cluster. | Go to [Escalation](#escalation-and-evidence-package). |
+| Storage objects | The block below (`Get-StorageSubSystem`, `Get-StoragePool -IsPrimordial $false`, `Get-VirtualDisk`) | `STORAGE_OBJECTS_OK`, and the same counts as on the other machines of the cluster | `STORAGE_OBJECTS_MISSING`, `STORAGE_OBJECTS_FAILED` (keeps the error) or `STORAGE_OBJECTS_TIMEOUT`: don't run Step 3 again. Go to [Escalation](#escalation-and-evidence-package). |
 | Cluster health | `Get-ClusterNode`, `Get-ClusterResource`, `Get-ClusterSharedVolume` | Every machine `Up`; the pool resource and every CSV `Online` | Go to [Escalation](#escalation-and-evidence-package). |
 | Event logs | **Microsoft-Windows-StorageManagement/Operational** | Event ID 2023 ("Successfully initialized the Storage Management Provider.") after the restart, and no new Service Control Manager 7011 for smphost in the System log | Go to [Escalation](#escalation-and-evidence-package). |
 
-This block changes nothing. It counts the storage objects this machine returns:
+This block changes nothing. It counts the storage objects this machine returns, and stops waiting after 120 seconds:
 
 ```powershell
 & {
-    'Subsystems: ' + @(Get-StorageSubSystem -ErrorAction Stop).Count
-    'Pools (not primordial): ' + @(Get-StoragePool -IsPrimordial $false -ErrorAction Stop).Count
-    'Virtual disks: ' + @(Get-VirtualDisk -ErrorAction Stop).Count
+    $job = Start-Job -ScriptBlock {
+        [pscustomobject]@{
+            Subsystems = @(Get-StorageSubSystem -ErrorAction Stop).Count
+            Pools      = @(Get-StoragePool -IsPrimordial $false -ErrorAction Stop).Count
+            Disks      = @(Get-VirtualDisk -ErrorAction Stop).Count
+        }
+    }
+    if (Wait-Job -Job $job -Timeout 120) {
+        try {
+            $r = Receive-Job -Job $job -ErrorAction Stop
+            if ([string]$job.State -eq 'Completed' -and $r.Pools -ge 1 -and $r.Subsystems -ge 1) { 'STORAGE_OBJECTS_OK' } else { 'STORAGE_OBJECTS_MISSING' }
+            'Subsystems: ' + $r.Subsystems
+            'Pools (not primordial): ' + $r.Pools
+            'Virtual disks: ' + $r.Disks
+        } catch {
+            'STORAGE_OBJECTS_FAILED'
+            'A storage query failed: ' + $_.Exception.Message
+        }
+    } else {
+        Stop-Job -Job $job
+        'STORAGE_OBJECTS_TIMEOUT'
+        'The storage queries did not finish in 120 seconds.'
+    }
+    Remove-Job -Job $job -Force
 }
 ```
 
@@ -481,6 +517,7 @@ Escalate to Microsoft Support when any of these is true:
 - Step 2 printed `DATAPATH_STALLS_PAST`. Escalate after the fix: storage I/O stalls need their own investigation, and restarting smphost doesn't fix them.
 - Step 1 still prints `SMAPI_VIEW_EMPTY` or `SMAPI_QUERY_FAILED` after Step 3.
 - The condition returns on the same machine within 24 hours.
+- The machine left active cluster membership (Failover Clustering Event ID 1135 in the System log) or a volume was Detached while the condition was present.
 - Step 1 printed `CLUSTER_POOL_NOT_ONLINE` or `CLUSTER_STATE_UNKNOWN`.
 - Step 3 printed `SMPHOST_SHARED_PROCESS` or `SMPHOST_NOT_RESTARTED`.
 
@@ -497,6 +534,7 @@ This block changes nothing. It prints the related events from the last 24 hours 
     $inv = [Globalization.CultureInfo]::InvariantCulture
     $queries = @(
         @{ Log = 'System'; XPath = "*[System[Provider[@Name='Service Control Manager'] and (EventID=7011 or EventID=7031 or EventID=7034 or EventID=7046) and TimeCreated[timediff(@SystemTime) <= 86400000]]]" },
+        @{ Log = 'System'; XPath = "*[System[Provider[@Name='Microsoft-Windows-FailoverClustering'] and (EventID=1135) and TimeCreated[timediff(@SystemTime) <= 86400000]]]" },
         @{ Log = 'Microsoft-Windows-StorageManagement/Operational'; XPath = '*[System[(EventID=2023) and TimeCreated[timediff(@SystemTime) <= 86400000]]]' }
     )
     foreach ($q in $queries) {
