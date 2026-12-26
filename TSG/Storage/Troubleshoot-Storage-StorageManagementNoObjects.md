@@ -101,7 +101,7 @@ Service 'Microsoft Storage Spaces SMP (smphost)' cannot be stopped due to the fo
 | Gate | Pre-check | Expected result or output | Stop condition | Owner |
 | --- | --- | --- | --- | --- |
 | Permissions | Open PowerShell with **Run as administrator** on the affected machine. | The session is elevated. | You can't open an elevated session on the machine. | Customer IT |
-| Cluster health | [Step 1](#step-1-compare-the-cluster-pool-with-the-storage-management-view) | `SMAPI_VIEW_EMPTY` or `SMAPI_QUERY_FAILED` on the affected machine | `CLUSTER_POOL_NOT_ONLINE` or `CLUSTER_STATE_UNKNOWN`: the cluster or pool itself has a problem. Don't use this guide. | Cluster admin |
+| Cluster health | [Step 1](#step-1-compare-the-cluster-pool-with-the-storage-management-view), and the gate at the start of [Step 3](#step-3-restart-the-smphost-service-on-the-affected-machine) | `SMAPI_VIEW_EMPTY` or `SMAPI_QUERY_FAILED` on the affected machine; every node `Up`, every clustered pool resource and every CSV `Online` | `CLUSTER_POOL_NOT_ONLINE`, `CLUSTER_NOT_READY` or `CLUSTER_STATE_UNKNOWN`: the cluster or pool itself has a problem. Don't restart smphost. | Cluster admin |
 | Storage data path | [Step 2](#step-2-check-for-storage-data-path-stalls) | `DATAPATH_STALLS_NONE` | `DATAPATH_STALLS_FOUND`: escalate. You can still restore the management view, but it doesn't fix the stalls. | Cluster admin, Microsoft CSS |
 | Other operations | Confirm that no solution update, add-node, or repair operation is running on the cluster. | Nothing is running. | An operation is running: wait until it ends. | Cluster admin |
 
@@ -284,19 +284,53 @@ Run the mitigation only when Step 1 printed `SMAPI_VIEW_EMPTY` or `SMAPI_QUERY_F
 
 ### Step 3: Restart the smphost service on the affected machine
 
-**Changes:** restarts the Microsoft Storage Spaces SMP (smphost) service on this machine only, then refreshes the storage provider cache. The step stops without a change if another service shares the smphost process. Storage management commands running on this machine at that moment fail. The pool, the virtual disks, the CSVs, and VM storage I/O are not changed.
+**Changes:** restarts the Microsoft Storage Spaces SMP (smphost) service on this machine only, then refreshes the storage provider cache. The step first checks that every node is Up and every clustered pool resource and CSV is Online, and that it can read the smphost service and its process. It stops without a change if any of these checks fails, or if another service shares the smphost process. Storage management commands running on this machine at that moment fail. The pool, the virtual disks, the CSVs, and VM storage I/O are not changed.
 
 The block finishes within about four minutes. When smphost has stopped responding, `Restart-Service` reports that the service "cannot be stopped"; the Service Control Manager then replaces the service process, and the block confirms that by comparing the process ID.
 
 ```powershell
 & {
+    try {
+        $nodes = @(Get-ClusterNode -ErrorAction Stop)
+        $pools = @(Get-ClusterResource -ErrorAction Stop | Where-Object { [string]$_.ResourceType -eq 'Storage Pool' })
+        $csvs = @(Get-ClusterSharedVolume -ErrorAction Stop)
+    } catch {
+        'CLUSTER_STATE_UNKNOWN'
+        'Could not read the cluster state: ' + $_.Exception.Message + ' Nothing was changed.'
+        return
+    }
+    $notReady = @()
+    $notReady += @($nodes | Where-Object { [string]$_.State -ne 'Up' } | ForEach-Object { 'node ' + $_.Name + ' is ' + $_.State })
+    $notReady += @($pools | Where-Object { [string]$_.State -ne 'Online' } | ForEach-Object { 'pool resource ' + $_.Name + ' is ' + $_.State })
+    $notReady += @($csvs | Where-Object { [string]$_.State -ne 'Online' } | ForEach-Object { 'CSV ' + $_.Name + ' is ' + $_.State })
+    if ($pools.Count -eq 0) { $notReady += 'no clustered Storage Pool resource was found' }
+    if ($notReady.Count -gt 0) {
+        'CLUSTER_NOT_READY'
+        'Not every node is Up and every pool resource and CSV Online: ' + ($notReady -join '; ') + '. Nothing was changed.'
+        return
+    }
     $filter = 'Name=''smphost'''
-    $before = Get-CimInstance -ClassName Win32_Service -Filter $filter
-    $oldId = [int]$before.ProcessId
-    $hosted = @(Get-CimInstance -ClassName Win32_Service -Filter ('ProcessId=' + $oldId) | ForEach-Object { [string]$_.Name })
-    if ($oldId -ne 0 -and ($hosted.Count -ne 1 -or $hosted[0] -ne 'smphost')) {
+    try {
+        $before = Get-CimInstance -ClassName Win32_Service -Filter $filter -ErrorAction Stop
+        if ($null -eq $before) { throw 'The smphost service was not found.' }
+        $oldId = [int]$before.ProcessId
+        $hosted = @()
+        if ($oldId -ne 0) {
+            $hosted = @(Get-CimInstance -ClassName Win32_Service -Filter ('ProcessId=' + $oldId) -ErrorAction Stop | ForEach-Object { [string]$_.Name })
+        }
+    } catch {
+        'SMPHOST_STATE_UNKNOWN'
+        'Could not read the smphost service or its process: ' + $_.Exception.Message + ' Nothing was changed.'
+        return
+    }
+    if ($oldId -eq 0) {
+        'SMPHOST_NOT_RUNNING'
+        'smphost is ' + $before.State + ' and has no process. Nothing was changed.'
+        return
+    }
+    if ($hosted.Count -ne 1 -or $hosted[0] -ne 'smphost') {
         'SMPHOST_SHARED_PROCESS'
-        'Process ' + $oldId + ' also hosts: ' + ($hosted -join ', ') + '. Nothing was changed.'
+        'Process ' + $oldId + ' hosts: ' + ($hosted -join ', ') + '. Nothing was changed.'
         return
     }
     $job = Start-Job -ScriptBlock { Restart-Service -Name smphost -ErrorAction Stop -WarningAction SilentlyContinue }
@@ -310,22 +344,38 @@ The block finishes within about four minutes. When smphost has stopped respondin
     Remove-Job -Job $job -Force
     Start-Service -Name smphost -ErrorAction SilentlyContinue
     $job = Start-Job -ScriptBlock { Update-StorageProviderCache -DiscoveryLevel Full -ErrorAction Stop }
-    $refreshed = [bool](Wait-Job -Job $job -Timeout 150)
-    if (-not $refreshed) { Stop-Job -Job $job }
+    $refreshed = $false
+    $refreshNote = 'Storage provider cache refresh finished.'
+    if (Wait-Job -Job $job -Timeout 150) {
+        try {
+            Receive-Job -Job $job -ErrorAction Stop | Out-Null
+            if ([string]$job.State -eq 'Completed') { $refreshed = $true } else { $refreshNote = 'Storage provider cache refresh ended in state ' + $job.State + '.' }
+        } catch {
+            $refreshNote = 'Storage provider cache refresh failed: ' + $_.Exception.Message
+        }
+    } else {
+        Stop-Job -Job $job
+        $refreshNote = 'Storage provider cache refresh did not finish in 150 seconds.'
+    }
     Remove-Job -Job $job -Force
-    $after = Get-CimInstance -ClassName Win32_Service -Filter $filter
-    if ([string]$after.State -eq 'Running' -and [int]$after.ProcessId -ne $oldId) { 'SMPHOST_RESTARTED' } else { 'SMPHOST_NOT_RESTARTED' }
+    try { $after = Get-CimInstance -ClassName Win32_Service -Filter $filter -ErrorAction Stop } catch { $after = $null }
+    if ($null -ne $after -and [string]$after.State -eq 'Running' -and [int]$after.ProcessId -ne $oldId) { 'SMPHOST_RESTARTED' } else { 'SMPHOST_NOT_RESTARTED' }
     $stopNote
+    $refreshNote
     'smphost before: process ID ' + $oldId
-    'smphost now: ' + $after.State + ', process ID ' + $after.ProcessId
-    'Storage provider cache refresh finished: ' + $refreshed
+    if ($null -ne $after) { 'smphost now: ' + $after.State + ', process ID ' + $after.ProcessId } else { 'smphost now: could not be read' }
+    'Storage provider cache refreshed: ' + $refreshed
 }
 ```
 
 | Result | What it means | What to do |
 | --- | --- | --- |
-| `SMPHOST_RESTARTED` | smphost runs in a new process. A "cannot be stopped" message on the next line is expected when the service had stopped responding. | Go to [Verification](#verification). |
+| `SMPHOST_RESTARTED` | smphost runs in a new process. A "cannot be stopped" message on the next line is expected when the service had stopped responding. The output also says whether the cache refresh completed, with its error text if it didn't. | Go to [Verification](#verification). |
 | `SMPHOST_NOT_RESTARTED` | smphost is not Running in a new process. | Don't end the process yourself. Go to [Rollback](#rollback), then [Escalation](#escalation-and-evidence-package). |
+| `CLUSTER_NOT_READY` | A node is not Up, or a clustered pool resource or CSV is not Online. The output names it. Nothing was changed. | Don't restart smphost. Go to [Escalation](#escalation-and-evidence-package). |
+| `CLUSTER_STATE_UNKNOWN` | The step couldn't read the cluster state. Nothing was changed. | Go to [Escalation](#escalation-and-evidence-package). |
+| `SMPHOST_STATE_UNKNOWN` | The step couldn't read the smphost service or its process. Nothing was changed. | Go to [Escalation](#escalation-and-evidence-package). |
+| `SMPHOST_NOT_RUNNING` | smphost has no process. Nothing was changed. | Go to [Rollback](#rollback) to start it, then run [Step 1](#step-1-compare-the-cluster-pool-with-the-storage-management-view) once more. If it doesn't print `SMAPI_VIEW_OK`, go to [Escalation](#escalation-and-evidence-package). |
 | `SMPHOST_SHARED_PROCESS` | Another service shares the smphost process on this machine. Nothing was changed. | Don't end the process. Go to [Escalation](#escalation-and-evidence-package). |
 
 ## Rollback
@@ -334,7 +384,7 @@ The restart doesn't change configuration, so there is nothing to undo. If smphos
 
 | Mitigation step | Trigger to roll back | Rollback action | Expected rollback output | Verification after rollback |
 | --- | --- | --- | --- | --- |
-| Step 3 | Step 3 printed `SMPHOST_NOT_RESTARTED` | Start the service with the block below. | `Running` | Run Step 1 once more. If it doesn't print `SMAPI_VIEW_OK`, go to [Escalation](#escalation-and-evidence-package). |
+| Step 3 | Step 3 printed `SMPHOST_NOT_RESTARTED` or `SMPHOST_NOT_RUNNING` | Start the service with the block below. | `Running` | Run Step 1 once more. If it doesn't print `SMAPI_VIEW_OK`, go to [Escalation](#escalation-and-evidence-package). |
 
 **Changes:** starts the smphost service on this machine if it is stopped. Nothing else changes.
 
